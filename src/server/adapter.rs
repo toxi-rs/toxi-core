@@ -131,6 +131,11 @@ where
             log::info!("WebSocket upgrade: {} {}", req.method(), req.uri().path());
         }
             
+        // Method and Uri are both Bytes-backed, so holding on to them for the
+        // error path costs an atomic increment rather than an allocation.
+        let method = req.method().clone();
+        let uri = req.uri().clone();
+
         let req = req.map(|b| b.boxed());
         let fut = self.inner.call(req);
         let cors = self.cors.clone();
@@ -145,9 +150,9 @@ where
                     Ok(hyper_response)
                 },
                 Err(error) => {
-                    let env = std::env::var("TOXI_ENV").unwrap_or_else(|_| "development".to_string());
-                    
-                    if env == "development" && accepts_html && error.is_server_error() {
+                    log_failure(&method, &uri, &error);
+
+                    if in_development() && accepts_html && error.is_server_error() {
                         use bytes::Bytes;
                         use http_body_util::Full;
                         use hyper::header::{CONTENT_TYPE, SERVER};
@@ -176,4 +181,41 @@ where
             }
         })
     }
+}
+
+/// Whether this is a development run. Read once - this used to be a
+/// `std::env::var` on every failing request.
+fn in_development() -> bool {
+    static DEV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEV.get_or_init(|| {
+        std::env::var("TOXI_ENV")
+            .map(|v| v == "development")
+            .unwrap_or(true)
+    })
+}
+
+/// One line per failed request, with the whole source chain on it.
+///
+/// Without this a 500 reached the client and left nothing behind, so the only
+/// way to find out what broke was to reproduce it.
+fn log_failure(method: &http::Method, uri: &http::Uri, error: &Error) {
+    if !error.is_server_error() {
+        // The client got it wrong, and it already knows.
+        log::debug!("{method} {} -> {} {error}", uri.path(), error.status_code().as_u16());
+        return;
+    }
+
+    let mut chain = String::new();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        chain.push_str("\n  caused by: ");
+        chain.push_str(&cause.to_string());
+        source = cause.source();
+    }
+
+    log::error!(
+        "{method} {} -> {} {error}{chain}",
+        uri.path(),
+        error.status_code().as_u16()
+    );
 }

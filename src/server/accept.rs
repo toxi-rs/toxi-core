@@ -284,3 +284,37 @@ where
         None => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workers_default_to_one_per_core_where_reuseport_exists() {
+        let n = default_workers();
+        assert!(n >= 1);
+        if cfg!(all(unix, not(target_os = "solaris"), not(target_os = "illumos"))) {
+            assert_eq!(n, std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1));
+        } else {
+            assert_eq!(n, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn several_listeners_can_share_one_address() {
+        // the whole per-core design rests on this
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let first = bind(addr, true).expect("first listener");
+        let shared = first.local_addr().expect("addr");
+        let second = bind(shared, true).expect("second listener on the same address");
+        assert_eq!(second.local_addr().unwrap().port(), shared.port());
+    }
+
+    #[tokio::test]
+    async fn without_reuseport_a_second_bind_is_refused() {
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let first = bind(addr, false).expect("first listener");
+        let shared = first.local_addr().expect("addr");
+        assert!(bind(shared, false).is_err(), "SO_REUSEADDR alone must not share a live socket");
+    }
+}
