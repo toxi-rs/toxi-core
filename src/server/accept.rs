@@ -1,0 +1,286 @@
+//! Accepting connections and handing them to hyper.
+//!
+//! The interesting part is [`workers`]: one listener and one single-threaded
+//! runtime per core, each with SO_REUSEPORT, so the kernel spreads incoming
+//! connections and a connection is served start to finish on the thread that
+//! accepted it. The alternative - one accept loop feeding a work-stealing
+//! runtime - moves half of them to another core first.
+
+use std::error::Error as StdError;
+use std::net::SocketAddr;
+
+use hyper::server::conn::{http1, http2};
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tower_service::Service;
+
+use super::{BodyAdapter, HttpVersion, TokioExecutor};
+use crate::error::{Error, Result};
+use crate::types::{ToxiRequest, ToxiResponse};
+
+/// Everything a worker needs to serve a connection.
+pub(crate) struct Serving<S> {
+    pub service: S,
+    pub cors: Option<crate::router::CorsConfig>,
+    pub http_version: HttpVersion,
+}
+
+impl<S: Clone> Clone for Serving<S> {
+    fn clone(&self) -> Self {
+        Self {
+            service: self.service.clone(),
+            cors: self.cors.clone(),
+            http_version: self.http_version,
+        }
+    }
+}
+
+/// Bind a listener with a real backlog.
+///
+/// The default bind backlog drops or rejects bursts under connection churn.
+/// `reuseport` lets several listeners share the address, which is how the
+/// per-core workers each get their own.
+pub(crate) fn bind(addr: SocketAddr, reuseport: bool) -> Result<TcpListener> {
+    let socket = match addr {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
+    #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+    if reuseport {
+        socket.set_reuseport(true)?;
+    }
+    #[cfg(not(all(unix, not(target_os = "solaris"), not(target_os = "illumos"))))]
+    let _ = reuseport;
+    socket.bind(addr)?;
+    Ok(socket.listen(1024)?)
+}
+
+/// How many workers to run when nothing says otherwise.
+pub(crate) fn default_workers() -> usize {
+    // Only worth it where SO_REUSEPORT exists; elsewhere one accept loop on a
+    // multi-threaded runtime is what we had and it stays.
+    if cfg!(all(unix, not(target_os = "solaris"), not(target_os = "illumos"))) {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        1
+    }
+}
+
+/// Listen for the signals that mean "stop", once per process.
+pub(crate) fn shutdown_channel() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let ctrl_c = tokio::signal::ctrl_c();
+        #[cfg(unix)]
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler");
+
+        #[cfg(unix)]
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = sigterm.recv() => {}
+        }
+        #[cfg(not(unix))]
+        ctrl_c.await.ok();
+
+        log::info!("Received shutdown signal, shutting down gracefully...");
+        let _ = tx.send(true);
+    });
+    rx
+}
+
+/// Accept until told to stop, then let in-flight requests finish.
+pub(crate) async fn accept_loop<S>(
+    listener: TcpListener,
+    serving: Serving<S>,
+    mut shutdown: watch::Receiver<bool>,
+    announce: bool,
+) -> Result<()>
+where
+    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+{
+    loop {
+        tokio::select! {
+            result = listener.accept() => {
+                let (stream, _) = result?;
+                let serving = serving.clone();
+                tokio::task::spawn(serve_connection(stream, serving));
+            }
+            _ = shutdown.changed() => {
+                if announce {
+                    log::info!("No longer accepting new connections. Waiting for in-flight requests...");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                if announce {
+                    log::info!("Shutdown complete.");
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn serve_connection<S>(stream: TcpStream, serving: Serving<S>)
+where
+    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+{
+    // Nagle off: small JSON responses stall behind delayed ACKs otherwise, at
+    // negligible packet cost. A failure here doesn't change the common path.
+    let _ = stream.set_nodelay(true);
+    let io = TokioIo::new(stream);
+
+    let http_version = serving.http_version;
+    let service = BodyAdapter::new(serving.service).with_cors(serving.cors);
+    let hyper_service = TowerToHyperService::new(service);
+
+    let result: std::result::Result<(), Box<dyn StdError + Send + Sync>> = match http_version {
+        HttpVersion::Http1 => {
+            http1::Builder::new()
+                // Caps worst-case read buffering; bodies stream regardless, so
+                // JSON workloads are unaffected while 500-connection bursts
+                // cannot each pin 400 KB.
+                .max_buf_size(32 * 1024)
+                // Reaps connections idle past the header timeout, so keep-alive
+                // counts cannot accumulate without bound.
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(std::time::Duration::from_secs(75))
+                .serve_connection(io, hyper_service)
+                .with_upgrades()
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn StdError + Send + Sync>)
+        }
+        HttpVersion::Http2 => http2::Builder::new(TokioExecutor)
+            .serve_connection(io, hyper_service)
+            .await
+            .map_err(|e| Box::new(e) as Box<dyn StdError + Send + Sync>),
+        HttpVersion::Auto => {
+            hyper_util::server::conn::auto::Builder::new(TokioExecutor)
+                .serve_connection_with_upgrades(io, hyper_service)
+                .await
+        }
+    };
+
+    if let Err(err) = result {
+        report(&*err, http_version);
+    }
+}
+
+/// Decide whether a connection error is worth anyone's attention.
+///
+/// Clients disconnect, port scanners knock, proxies speak the wrong protocol.
+/// None of that is the application's fault, and logging it at error level
+/// buries the things that are.
+fn report(err: &(dyn StdError + Send + Sync), http_version: HttpVersion) {
+    let text = err.to_string();
+
+    if text.contains("invalid HTTP method") || text.contains("invalid HTTP version") {
+        log::warn!(
+            "Protocol mismatch - a client or reverse proxy may be sending HTTP/2 traffic to an \
+             HTTP/1.1 listener ({http_version:?}). Original error: {err}"
+        );
+        return;
+    }
+
+    if let Some(service_err) = err
+        .source()
+        .and_then(|e: &(dyn StdError + 'static)| e.downcast_ref::<Error>())
+    {
+        if service_err.is_server_error() {
+            log::error!("Service error: {service_err}");
+        }
+        return;
+    }
+
+    // A client that went away mid-request is routine.
+    const EXPECTED: [&str; 5] = [
+        "connection closed",
+        "broken pipe",
+        "connection reset",
+        "unexpected end of file",
+        "error shutting down connection",
+    ];
+    if EXPECTED.iter().any(|m| text.contains(m)) {
+        log::debug!("Connection closed early: {err}");
+        return;
+    }
+
+    log::warn!("Connection error: {err}");
+}
+
+/// One listener and one single-threaded runtime per worker.
+pub(crate) async fn workers<S>(
+    addr: SocketAddr,
+    serving: Serving<S>,
+    count: usize,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()>
+where
+    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+{
+    // Bind the first listener on this thread so a bad address fails here,
+    // where the error can still be returned, rather than inside a worker.
+    let mut first = Some(bind(addr, true)?);
+
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<Result<()>>(count);
+
+    for index in 0..count {
+        let serving = serving.clone();
+        let shutdown = shutdown.clone();
+        let done = done_tx.clone();
+        let listener = first.take().map(|l| l.into_std()).transpose()?;
+
+        std::thread::Builder::new()
+            .name(format!("toxi-worker-{index}"))
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(e) => {
+                        let _ = done.blocking_send(Err(Error::InternalServerError(format!(
+                            "worker runtime: {e}"
+                        ))));
+                        return;
+                    }
+                };
+
+                let outcome = runtime.block_on(async move {
+                    let listener = match listener {
+                        Some(std_listener) => {
+                            std_listener.set_nonblocking(true)?;
+                            TcpListener::from_std(std_listener)?
+                        }
+                        None => bind(addr, true)?,
+                    };
+                    // Only the first worker narrates, or shutdown is logged
+                    // once per core.
+                    accept_loop(listener, serving, shutdown, index == 0).await
+                });
+                let _ = done.blocking_send(outcome);
+            })
+            .map_err(|e| Error::InternalServerError(format!("worker thread: {e}")))?;
+    }
+    drop(done_tx);
+
+    let mut first_error = None;
+    while let Some(outcome) = done_rx.recv().await {
+        if let Err(e) = outcome {
+            if first_error.is_none() {
+                first_error = Some(e);
+            }
+        }
+    }
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}

@@ -267,6 +267,6 @@ pub mod helpers {
 #[macro_export]
 macro_rules! json_response {
     ($($tt:tt)*) => {
-        $crate::ToxiResponse::json(serde_json::json!($($tt)*))
+        $crate::ToxiResponse::json($crate::__private::serde_json::json!($($tt)*))
     };
 }

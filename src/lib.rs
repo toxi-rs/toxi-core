@@ -72,6 +72,7 @@ pub mod error;
 /// Custom extractors implement the [`FromRequest`](extract::FromRequest) trait.
 pub mod addr;
 pub mod extract;
+pub mod json;
 pub mod params;
 
 /// Extension trait for `Request` with body-reading helpers.
@@ -124,6 +125,7 @@ pub use error::{Error, Result};
 /// Common request extractors.
 pub use extract::{FromRequest, Json, Path, Query, State, Form, Cookies, Body, WebSocketUpgrade, PathParams};
 pub use addr::ListenAddr;
+pub use json::Value;
 pub use params::{ParamValue, Params};
 
 /// Re-exports from the `http` crate.
@@ -160,3 +162,9 @@ pub use versioning::{ApiVersion, VersionedRouter};
 ///
 /// These provide cleaner syntax: `json!({...})`, `text("...")`, `html("...")`
 pub use response::helpers::{json, text, html};
+
+#[doc(hidden)]
+pub mod __private {
+    // macros reach serde_json through here so user crates don't need it
+    pub use serde_json;
+}
