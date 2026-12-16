@@ -45,12 +45,15 @@ impl TlsConfig {
         // explicit install every TLS handshake panics at runtime. ring is
         // installed once here so all TLS users are covered. The call is
         // idempotent and a repeated install from another crate is ignored.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let _ = rustls::crypto::CryptoProvider::install_default((*provider).clone());
 
         let certs = load_certs(&self.cert_path)?;
         let key = load_private_key(&self.key_path)?;
 
-        let mut config = ServerConfig::builder()
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| Error::InternalServerError(e.to_string()))?
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .map_err(|e| Error::InternalServerError(e.to_string()))?;
