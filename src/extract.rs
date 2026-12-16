@@ -165,12 +165,10 @@ impl<T: Clone + Send + Sync + 'static> FromRequest for State<T> {
             return Ok(State(state.clone()));
         }
 
-        // 2. Check global router extensions
-        if let Some(router_exts) = req.extensions().get::<std::sync::Arc<std::sync::RwLock<http::Extensions>>>() {
-            if let Ok(exts) = router_exts.read() {
-                if let Some(state) = exts.get::<T>() {
-                    return Ok(State(state.clone()));
-                }
+        // 2. Router state. No lock: it is fixed before the first request.
+        if let Some(router_exts) = req.extensions().get::<std::sync::Arc<http::Extensions>>() {
+            if let Some(state) = router_exts.get::<T>() {
+                return Ok(State(state.clone()));
             }
         }
 

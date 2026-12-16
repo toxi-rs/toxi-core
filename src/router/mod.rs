@@ -36,7 +36,11 @@ pub struct Router {
     // atomic increment instead of reallocating the route table. Mutation
     // goes through `Arc::make_mut`, which clones only when shared.
     routes: Arc<Tree>,
-    extensions: Arc<std::sync::RwLock<http::Extensions>>,
+    // None until with_state is called, so a router with no shared state skips
+    // an extensions insert per request. Immutable once built: state used to
+    // sit behind an RwLock and every request took a read lock on the same
+    // cache line, which is fine on four cores and stops scaling on sixty.
+    extensions: Option<Arc<http::Extensions>>,
     // Both are cloned once per request by `Service::call`, because hyper's
     // Service takes `&self` while tower's takes `&mut self`, so the future has
     // to own what it reads. Behind an Arc that clone is an atomic increment;
@@ -51,7 +55,7 @@ impl Router {
     pub fn new() -> Self {
         Self {
             routes: Arc::new(Tree::new()),
-            extensions: Arc::new(std::sync::RwLock::new(http::Extensions::new())),
+            extensions: None,
             middleware: Arc::new(Vec::new()),
             cors_config: None,
         }
@@ -59,9 +63,10 @@ impl Router {
 
     /// Add a shared state to the router that will be available in all handlers
     pub fn with_state<T: Clone + Send + Sync + 'static>(&mut self, state: T) {
-        if let Ok(mut exts) = self.extensions.write() {
-            exts.insert(state);
-        }
+        let store = self
+            .extensions
+            .get_or_insert_with(|| Arc::new(http::Extensions::new()));
+        Arc::make_mut(store).insert(state);
     }
 
     /// Register a handler for `GET` requests at the given path.
@@ -221,8 +226,10 @@ impl Router {
         if !params.is_empty() {
             req.extensions_mut().insert(PathParams(params));
         }
-        // Router extensions carry global state for the State extractor.
-        req.extensions_mut().insert(self.extensions.clone());
+        // Only routers that were given state need to carry it.
+        if let Some(store) = &self.extensions {
+            req.extensions_mut().insert(store.clone());
+        }
         handler.call(req).await
     }
 

@@ -38,9 +38,7 @@ async fn setup_db(rows: i64) -> DbPool {
 
 async fn read_id(db: &DbPool, id: i64) -> i64 {
     use toxi_db::sqlx::Row;
-    db.fetch_one(toxi_db::sqlx::query(&format!(
-        "SELECT id FROM users WHERE id = {id}"
-    )))
+    db.fetch_one_sql(toxi_db::query("SELECT id FROM users WHERE id = ?").bind(id))
     .await
     .ok()
     .flatten()
