@@ -44,6 +44,16 @@ pub mod http3_server;
 #[cfg(feature = "http3")]
 pub use http3_server::Http3Server;
 
+// the http3 listener below runs its own HTTP/1.1 half, so it needs these
+#[cfg(feature = "http3")]
+use std::error::Error as StdError;
+#[cfg(feature = "http3")]
+use hyper::server::conn::http1;
+#[cfg(feature = "http3")]
+use hyper_util::rt::TokioIo;
+#[cfg(feature = "http3")]
+use hyper_util::service::TowerToHyperService;
+
 mod accept;
 mod adapter;
 
