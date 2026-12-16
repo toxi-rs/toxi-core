@@ -133,7 +133,7 @@ impl<T: DeserializeOwned + Send> FromRequest for Json<T> {
 /// Populated by the router when a route with dynamic segments (e.g. `/users/:id`)
 /// is matched. The [`Path`] extractor reads these parameters from request extensions.
 #[derive(Clone)]
-pub struct PathParams(pub serde_json::Value);
+pub struct PathParams(pub crate::params::Params);
 
 // Helper to serialize responses as JSON
 impl<T: serde::Serialize> Json<T> {
@@ -396,12 +396,12 @@ impl FromRequest for WebSocketUpgrade {
             (upgrade, key)
         };
 
-        if upgrade.as_deref() == Some("websocket") && key.is_some() {
+        if let (Some("websocket"), Some(key)) = (upgrade.as_deref(), key) {
             let on_upgrade = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>();
             let extensions = req.extensions().clone();
 
             Ok(WebSocketUpgrade {
-                key: key.unwrap(),
+                key,
                 on_upgrade,
                 extensions,
             })

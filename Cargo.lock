@@ -3600,7 +3600,6 @@ dependencies = [
  "hyper-util",
  "log",
  "quinn",
- "regex",
  "reqwest",
  "rustls",
  "rustls-pemfile",

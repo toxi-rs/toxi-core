@@ -3,7 +3,7 @@
 //! The foundational HTTP kernel and routing engine for the **Toxi** framework.
 //!
 //! `toxi-core` provides everything needed to build high-performance HTTP services:
-//! a regex-based router with typed extractors, an HTTP/1.1 and HTTP/2 server,
+//! a prefix-tree router with typed extractors, an HTTP/1.1 and HTTP/2 server,
 //! TLS/HTTPS support with ALPN negotiation, middleware composition via Tower,
 //! and a rich set of response helpers.
 //!
@@ -70,7 +70,9 @@ pub mod error;
 /// [`Body<T>`](extract::Body), [`WebSocketUpgrade`](extract::WebSocketUpgrade).
 ///
 /// Custom extractors implement the [`FromRequest`](extract::FromRequest) trait.
+pub mod addr;
 pub mod extract;
+pub mod params;
 
 /// Extension trait for `Request` with body-reading helpers.
 pub mod request;
@@ -121,6 +123,8 @@ pub use error::{Error, Result};
 
 /// Common request extractors.
 pub use extract::{FromRequest, Json, Path, Query, State, Form, Cookies, Body, WebSocketUpgrade, PathParams};
+pub use addr::ListenAddr;
+pub use params::{ParamValue, Params};
 
 /// Re-exports from the `http` crate.
 pub use http::{StatusCode, Method, HeaderMap, HeaderValue};

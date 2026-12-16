@@ -1,0 +1,200 @@
+//! Whatever you'd naturally write for an address.
+//!
+//! A quickstart should not have to spell out `std::net::SocketAddr::from(([127,
+//! 0, 0, 1], 8080))` before it can say hello. Anything here that reads like an
+//! address is one:
+//!
+//! ```rust,ignore
+//! Server::new(router).listen(8080).await
+//! Server::new(router).listen("0.0.0.0:8080").await
+//! Server::new(router).listen("localhost:3000").await
+//! Server::new(router).listen(([0, 0, 0, 0], 80)).await
+//! ```
+//!
+//! Or say nothing at all and let `toxi.toml` and the environment decide:
+//!
+//! ```rust,ignore
+//! Server::new(router).run().await
+//! ```
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+
+use crate::error::{Error, Result};
+
+/// Something that names an address to listen on.
+///
+/// Implemented for ports, strings, tuples and `SocketAddr` itself, so the call
+/// site can be as short as the situation allows.
+pub trait ListenAddr {
+    /// Resolve to an address, or explain what could not be read.
+    fn listen_addr(self) -> Result<SocketAddr>;
+}
+
+impl ListenAddr for SocketAddr {
+    fn listen_addr(self) -> Result<SocketAddr> {
+        Ok(self)
+    }
+}
+
+/// A bare port listens on loopback, which is what you want while developing.
+/// Reach for `"0.0.0.0:8080"` to accept traffic from elsewhere.
+impl ListenAddr for u16 {
+    fn listen_addr(self) -> Result<SocketAddr> {
+        Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, self)))
+    }
+}
+
+impl ListenAddr for (IpAddr, u16) {
+    fn listen_addr(self) -> Result<SocketAddr> {
+        Ok(SocketAddr::from(self))
+    }
+}
+
+impl ListenAddr for (Ipv4Addr, u16) {
+    fn listen_addr(self) -> Result<SocketAddr> {
+        Ok(SocketAddr::from(self))
+    }
+}
+
+impl ListenAddr for (Ipv6Addr, u16) {
+    fn listen_addr(self) -> Result<SocketAddr> {
+        Ok(SocketAddr::from(self))
+    }
+}
+
+impl ListenAddr for ([u8; 4], u16) {
+    fn listen_addr(self) -> Result<SocketAddr> {
+        Ok(SocketAddr::from(self))
+    }
+}
+
+impl ListenAddr for ([u16; 8], u16) {
+    fn listen_addr(self) -> Result<SocketAddr> {
+        Ok(SocketAddr::from(self))
+    }
+}
+
+impl ListenAddr for &str {
+    fn listen_addr(self) -> Result<SocketAddr> {
+        parse_str(self)
+    }
+}
+
+impl ListenAddr for String {
+    fn listen_addr(self) -> Result<SocketAddr> {
+        parse_str(&self)
+    }
+}
+
+impl ListenAddr for &String {
+    fn listen_addr(self) -> Result<SocketAddr> {
+        parse_str(self)
+    }
+}
+
+impl ListenAddr for (&str, u16) {
+    fn listen_addr(self) -> Result<SocketAddr> {
+        resolve(self)
+    }
+}
+
+/// `"8080"`, `"127.0.0.1:8080"`, `"[::1]:8080"` and `"localhost:3000"` all work.
+fn parse_str(text: &str) -> Result<SocketAddr> {
+    let text = text.trim();
+
+    if let Ok(addr) = text.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+
+    // A bare port, so that `listen("8080")` behaves like `listen(8080)`.
+    if let Ok(port) = text.parse::<u16>() {
+        return port.listen_addr();
+    }
+
+    // A name that needs resolving, such as `localhost:3000`.
+    resolve(text)
+}
+
+fn resolve(target: impl ToSocketAddrs + std::fmt::Debug) -> Result<SocketAddr> {
+    let described = format!("{target:?}");
+    let mut found = target
+        .to_socket_addrs()
+        .map_err(|e| Error::InternalServerError(format!("cannot listen on {described}: {e}")))?;
+
+    found.next().ok_or_else(|| {
+        Error::InternalServerError(format!("{described} did not resolve to any address"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_port_listens_on_loopback() {
+        let addr = 8080.listen_addr().unwrap();
+        assert_eq!(addr, SocketAddr::from(([127, 0, 0, 1], 8080)));
+    }
+
+    #[test]
+    fn a_port_written_as_text_means_the_same_thing() {
+        assert_eq!(
+            "8080".listen_addr().unwrap(),
+            8080u16.listen_addr().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_full_address_is_taken_as_written() {
+        assert_eq!(
+            "0.0.0.0:80".listen_addr().unwrap(),
+            SocketAddr::from(([0, 0, 0, 0], 80))
+        );
+    }
+
+    #[test]
+    fn an_ipv6_address_is_taken_as_written() {
+        assert_eq!(
+            "[::1]:8080".listen_addr().unwrap(),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 8080))
+        );
+    }
+
+    #[test]
+    fn surrounding_space_is_ignored() {
+        assert_eq!(
+            "  127.0.0.1:3000  ".listen_addr().unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], 3000))
+        );
+    }
+
+    #[test]
+    fn a_tuple_of_octets_works() {
+        assert_eq!(
+            ([0, 0, 0, 0], 8080).listen_addr().unwrap(),
+            SocketAddr::from(([0, 0, 0, 0], 8080))
+        );
+    }
+
+    #[test]
+    fn a_socket_addr_passes_straight_through() {
+        let addr = SocketAddr::from(([10, 0, 0, 1], 9000));
+        assert_eq!(addr.listen_addr().unwrap(), addr);
+    }
+
+    #[test]
+    fn localhost_resolves() {
+        let addr = "localhost:3000".listen_addr().unwrap();
+        assert_eq!(addr.port(), 3000);
+        assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
+    fn nonsense_says_what_was_wrong() {
+        let err = "not an address".listen_addr().unwrap_err();
+        assert!(
+            format!("{err}").contains("not an address"),
+            "the message should quote what it was given: {err}"
+        );
+    }
+}

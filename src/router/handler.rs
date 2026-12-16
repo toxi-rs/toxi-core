@@ -1,0 +1,208 @@
+//! Turning async functions into something the route tree can store.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use tower_service::Service;
+
+use crate::error::{Error, Result};
+use crate::types::{ToxiRequest, ToxiResponse};
+
+/// Trait for type-erased handlers stored in the router
+pub trait Endpoint: Send + Sync + 'static {
+    fn call(&self, req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>>;
+}
+
+impl Endpoint for Arc<dyn Endpoint> {
+    fn call(&self, req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>> {
+        (**self).call(req)
+    }
+}
+
+/// A `tower::Service` wrapper around a type-erased [`Endpoint`].
+///
+/// Bridges the `Endpoint` trait with tower's `Service` trait so that
+/// handlers can be used with tower middleware and hyper's server stack.
+pub struct EndpointService(pub Arc<dyn Endpoint>);
+
+impl Clone for EndpointService {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl Service<ToxiRequest> for EndpointService {
+    type Response = ToxiResponse;
+    type Error = Error;
+    type Future = Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: ToxiRequest) -> Self::Future {
+        self.0.call(req)
+    }
+}
+
+impl Endpoint for EndpointService {
+    fn call(&self, req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>> {
+        self.0.call(req)
+    }
+}
+
+// Note: tower-http middleware like Cors and Compression change the response body type,
+// so they cannot be used as Endpoint-level middleware. They should be applied at the
+// Server level instead, after body type conversion.
+//
+// For CORS at the router level, use custom middleware that only modifies headers
+// without changing the body type.
+
+/// Trait for async functions that can be used as handlers
+pub trait Handler<Args>: Clone + Send + Sync + 'static {
+    fn call(&self, req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>>;
+}
+
+// Wrapper to convert Handler<Args> into Endpoint
+pub(crate) struct HandlerService<H, Args> {
+    handler: H,
+    _marker: std::marker::PhantomData<Args>,
+}
+
+impl<H, Args> HandlerService<H, Args> {
+    pub(crate) fn new(handler: H) -> Self {
+        Self {
+            handler,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<H, Args> Endpoint for HandlerService<H, Args>
+where
+    H: Handler<Args>,
+    Args: Send + Sync + 'static,
+{
+    fn call(&self, req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>> {
+        self.handler.call(req)
+    }
+}
+
+// Handler for Fn() -> Fut (no extractors)
+impl<F, Fut> Handler<()> for F
+where
+    F: Fn() -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Result<ToxiResponse>> + Send + 'static,
+{
+    fn call(&self, _req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>> {
+        Box::pin(self())
+    }
+}
+
+// Handler for Fn(ToxiRequest) -> Fut (raw request)
+impl<F, Fut> Handler<ToxiRequest> for F
+where
+    F: Fn(ToxiRequest) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Result<ToxiResponse>> + Send + 'static,
+{
+    fn call(&self, req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>> {
+        Box::pin(self(req))
+    }
+}
+
+/// Generate [`Handler`] implementations for functions with the given number
+/// of extractors. The built-in set covers arities 1 through 12. Users can
+/// extend beyond 12:
+///
+/// ```rust,ignore
+/// toxi::impl_handler_for_fn!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14);
+/// ```
+#[macro_export]
+macro_rules! impl_handler_for_fn {
+    // impl_handler_for_fn!(T1, T2, T3) — user-supplied type idents
+    ($($T:ident),+) => {
+        #[allow(non_snake_case)]
+        impl<F, Fut, $($T,)*> Handler<($($T,)*)> for F
+        where
+            F: Fn($($T,)*) -> Fut + Clone + Send + Sync + 'static,
+            Fut: Future<Output = Result<ToxiResponse>> + Send + 'static,
+            $($T: $crate::extract::FromRequest + Send + 'static,)*
+        {
+            fn call(&self, mut req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>> {
+                let handler = self.clone();
+                Box::pin(async move {
+                    $(let $T = $T::from_request(&mut req).await?;)*
+                    handler($($T,)*).await
+                })
+            }
+        }
+    };
+}
+
+// Built-in handler arities 1 through 12.
+// To add more: impl_handler_for_fn!(T1, T2, ..., T13, T14);
+impl_handler_for_fn!(T1);
+impl_handler_for_fn!(T1, T2);
+impl_handler_for_fn!(T1, T2, T3);
+impl_handler_for_fn!(T1, T2, T3, T4);
+impl_handler_for_fn!(T1, T2, T3, T4, T5);
+impl_handler_for_fn!(T1, T2, T3, T4, T5, T6);
+impl_handler_for_fn!(T1, T2, T3, T4, T5, T6, T7);
+impl_handler_for_fn!(T1, T2, T3, T4, T5, T6, T7, T8);
+impl_handler_for_fn!(T1, T2, T3, T4, T5, T6, T7, T8, T9);
+impl_handler_for_fn!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
+impl_handler_for_fn!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11);
+impl_handler_for_fn!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12);
+
+/// Trait that provides compile-time verification that a function is a valid handler.
+///
+/// This is used by the [`handler_fn`] function to give clear, readable error messages
+/// when a function doesn't satisfy the handler requirements, rather than the cryptic
+/// trait-bound errors that would otherwise surface from the router.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// use toxi::prelude::*;
+///
+/// // This compiles because the function matches Handler<(State<Arc<AppState>>,)>
+/// let h = handler_fn(my_handler);
+/// router.get("/users", h);
+///
+/// // This would fail at compile time with a clear error if the function
+/// // has extractors that don't implement FromRequest.
+/// ```
+pub trait IntoHandler<Args>: Handler<Args> + Sized {
+    fn into_handler(self) -> Self {
+        self
+    }
+}
+
+impl<H, Args> IntoHandler<Args> for H where H: Handler<Args> {}
+
+/// Compile-time handler verification helper.
+///
+/// Wraps a handler function and ensures at compile time that all its extractors
+/// implement `FromRequest`. Provides clearer error messages than raw trait bounds.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// use toxi::prelude::*;
+///
+/// async fn index(State(s): State<Arc<AppState>>) -> Result<ToxiResponse> {
+///     Ok(response::json(serde_json::json!({"ok": true})))
+/// }
+///
+/// // Verified at compile time:
+/// router.get("/", handler_fn(index));
+/// ```
+pub fn handler_fn<H, Args>(handler: H) -> H
+where
+    H: IntoHandler<Args>,
+    Args: Send + Sync + 'static,
+{
+    handler
+}

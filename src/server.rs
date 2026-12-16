@@ -4,6 +4,7 @@ use tokio::net::TcpListener;
 use hyper::server::conn::{http1, http2};
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
+use crate::addr::ListenAddr;
 use crate::error::{Error, Result};
 use crate::types::{ToxiRequest, ToxiResponse};
 use crate::router::CorsConfig;
@@ -174,7 +175,7 @@ where
             log::info!("WebSocket upgrade: {} {}", req.method(), req.uri().path());
         }
             
-        let req = req.map(|b| b.map_err(|e| e.into()).boxed());
+        let req = req.map(|b| b.boxed());
         let fut = self.inner.call(req);
         let cors = self.cors.clone();
 
@@ -225,13 +226,24 @@ where
 
 /// HTTP server that listens for incoming connections and dispatches
 /// requests to a tower service.
+/// The address `toxi.toml` and the environment agree on.
+///
+/// `Config::load` layers real environment variables over the file, so `PORT`
+/// from a host wins over anything written down - which is what every container
+/// platform expects.
+fn configured_addr() -> Result<SocketAddr> {
+    let config = toxi_config::Config::load()
+        .map_err(|e| Error::InternalServerError(format!("config: {e}")))?;
+    format!("{}:{}", config.server.host, config.server.port).listen_addr()
+}
+
 ///
 /// Binds a TCP listener, adapts incoming hyper requests via [`BodyAdapter`],
 /// and serves them over HTTP/1.1 or HTTP/2. Supports optional CORS configuration
 /// and graceful shutdown.
 pub struct Server<S> {
     service: S,
-    addr: Option<SocketAddr>,
+    addr: Option<Result<SocketAddr>>,
     cors_config: Option<CorsConfig>,
     http_version: HttpVersion,
     max_body_size: usize,
@@ -257,9 +269,17 @@ where
         }
     }
 
-    /// Set the socket address to bind to and return the server.
-    pub fn bind(mut self, addr: SocketAddr) -> Self {
-        self.addr = Some(addr);
+    /// Choose the address to listen on, and keep building.
+    ///
+    /// Takes a port, a string, a tuple or a `SocketAddr` - see [`ListenAddr`].
+    /// An address that cannot be read is reported by [`run`](Self::run) rather
+    /// than here, so the builder chain stays unbroken.
+    ///
+    /// ```rust,ignore
+    /// Server::new(router).bind(8080).run().await
+    /// ```
+    pub fn bind(mut self, addr: impl ListenAddr) -> Self {
+        self.addr = Some(addr.listen_addr());
         self
     }
 
@@ -297,17 +317,36 @@ where
         self
     }
 
-    /// Start the server using the stored address or fall back to `127.0.0.1:3000`.
-    pub async fn run(self) -> Result<()> {
-        let addr = self.addr.unwrap_or_else(|| "127.0.0.1:3000".parse().unwrap());
-        self.listen(addr).await
+    /// Start serving.
+    ///
+    /// With no address given, the one in `toxi.toml` is used, and the
+    /// environment overrides that - so a container host setting `PORT` is
+    /// obeyed without the application mentioning it. Failing all of those,
+    /// `127.0.0.1:3000`.
+    ///
+    /// ```rust,ignore
+    /// Server::new(router).run().await
+    /// ```
+    pub async fn run(mut self) -> Result<()> {
+        let addr = match self.addr.take() {
+            Some(chosen) => chosen?,
+            None => configured_addr()?,
+        };
+        self.serve_on(addr).await
     }
 
     /// Bind a TCP listener to the given address and serve requests.
     ///
     /// Handles SIGTERM/SIGINT for graceful shutdown: stops accepting new
     /// connections and waits for in-flight requests to complete.
-    pub async fn listen(self, addr: SocketAddr) -> Result<()> {
+    pub async fn listen(mut self, addr: impl ListenAddr) -> Result<()> {
+        let addr = addr.listen_addr()?;
+        self.addr = None;
+        self.serve_on(addr).await
+    }
+
+    /// Bind a TCP listener to a resolved address and serve requests.
+    async fn serve_on(self, addr: SocketAddr) -> Result<()> {
         // Explicit backlog via TcpSocket: the default bind backlog drops or
         // rejects bursts under connection churn, which costs nothing at
         // steady keep-alive and avoids collapse when clients reconnect.
@@ -441,7 +480,13 @@ where
 
     /// Listen with both HTTP/1.1 and HTTP/3 support
     #[cfg(feature = "http3")]
-    pub async fn listen_h3(self, addr: SocketAddr, cert_pem: &str, key_pem: &str) -> Result<()> {
+    pub async fn listen_h3(
+        self,
+        addr: impl ListenAddr,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> Result<()> {
+        let addr = addr.listen_addr()?;
         use rustls::ServerConfig;  
         use rustls_pemfile::{certs, pkcs8_private_keys};
         use std::io::Cursor;

@@ -1,6 +1,6 @@
 [package]
 name = "toxi-core"
-version = "3.1.11"
+version = "3.2.0"
 edition = "2021"
 authors = ["Meshack Bahati Ouma <bahatikylemeshack@gmail.com>"]
 description = "High-performance HTTP kernel and routing engine for the Toxi framework."
@@ -20,7 +20,6 @@ hyper = { version = "1.8.1", features = ["full"] }
 hyper-util = { version = "0.1.19", features = ["full"] }
 hyper-tungstenite = "0.13"
 tungstenite = "0.20"
-regex = "1.12.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 serde_urlencoded = "0.7.1"

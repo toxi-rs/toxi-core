@@ -18,6 +18,7 @@ pub enum ApiVersion {
 
 impl ApiVersion {
     /// Parse an API version from a string (e.g. `"v1"`, `"2"`).
+    #[allow(clippy::should_implement_trait)] // returns Option, not Result
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "v1" | "1" => Some(ApiVersion::V1),
@@ -146,7 +147,7 @@ impl DeprecationMiddleware {
             
             response.headers_mut().insert(
                 "Link",
-                format!("</api/docs>; rel=\"deprecation\"").parse().unwrap()
+                "</api/docs>; rel=\"deprecation\"".parse().unwrap()
             );
         }
     }
