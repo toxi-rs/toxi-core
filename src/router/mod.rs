@@ -37,8 +37,13 @@ pub struct Router {
     // goes through `Arc::make_mut`, which clones only when shared.
     routes: Arc<Tree>,
     extensions: Arc<std::sync::RwLock<http::Extensions>>,
-    middleware: Vec<Middleware>,
-    cors_config: Option<CorsConfig>,
+    // Both are cloned once per request by `Service::call`, because hyper's
+    // Service takes `&self` while tower's takes `&mut self`, so the future has
+    // to own what it reads. Behind an Arc that clone is an atomic increment;
+    // as a bare Vec it was a heap allocation per request, and CorsConfig
+    // carries four Vec<String> that were deep-copied with it.
+    middleware: Arc<Vec<Middleware>>,
+    cors_config: Option<Arc<CorsConfig>>,
 }
 
 impl Router {
@@ -47,7 +52,7 @@ impl Router {
         Self {
             routes: Arc::new(Tree::new()),
             extensions: Arc::new(std::sync::RwLock::new(http::Extensions::new())),
-            middleware: Vec::new(),
+            middleware: Arc::new(Vec::new()),
             cors_config: None,
         }
     }
@@ -127,7 +132,7 @@ impl Router {
         L::Service: Endpoint,
     {
         let layer = Arc::new(layer);
-        self.middleware.push(Arc::new(move |endpoint| {
+        Arc::make_mut(&mut self.middleware).push(Arc::new(move |endpoint| {
             Arc::new(layer.layer(EndpointService(endpoint)))
         }));
         self
@@ -169,7 +174,7 @@ impl Router {
     ///     .with_cors(CorsConfig::permissive());
     /// ```
     pub fn with_cors(mut self, config: CorsConfig) -> Self {
-        self.cors_config = Some(config);
+        self.cors_config = Some(Arc::new(config));
         self
     }
 

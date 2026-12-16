@@ -24,10 +24,8 @@ fn build_echo_router() -> toxi_core::router::Router {
             while let Some(msg) = read.next().await {
                 let msg = msg.expect("ws read error");
                 let is_close = msg.is_close();
-                if msg.is_text() || msg.is_binary() {
-                    if write.send(msg).await.is_err() {
-                        break;
-                    }
+                if (msg.is_text() || msg.is_binary()) && write.send(msg).await.is_err() {
+                    break;
                 }
                 if is_close {
                     break;
@@ -124,7 +122,7 @@ async fn test_ws_concurrent_connections() {
                 .expect("connect failed");
 
             let msg = format!("concurrent_{}", i);
-            ws.send(tokio_tungstenite::tungstenite::Message::Text(msg.clone().into()))
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(msg.clone()))
                 .await
                 .expect("send failed");
 
@@ -163,7 +161,7 @@ async fn test_ws_binary_message() {
         .expect("connect failed");
 
     let binary = vec![0u8, 1, 2, 3, 255];
-    ws.send(tokio_tungstenite::tungstenite::Message::Binary(binary.clone().into()))
+    ws.send(tokio_tungstenite::tungstenite::Message::Binary(binary.clone()))
         .await
         .expect("send failed");
 

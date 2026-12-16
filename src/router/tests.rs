@@ -238,6 +238,7 @@ async fn test_handler_with_12_extractors() {
     #[derive(Clone)]
     struct AppState;
 
+    #[allow(clippy::too_many_arguments)] // the point of the test is the arity
     async fn h12(
         _s1: State<AppState>,
         _s2: State<AppState>,
@@ -303,6 +304,7 @@ async fn test_handler_with_8_extractors() {
     #[derive(Clone)]
     struct AppState;
 
+    #[allow(clippy::too_many_arguments)] // the point of the test is the arity
     async fn h8(
         _s1: State<AppState>,
         _s2: State<AppState>,
