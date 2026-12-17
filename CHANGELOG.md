@@ -4,6 +4,22 @@ Per-crate history extracted from the monolith changelog
 ([meshackbahati/toxi](https://github.com/meshackbahati/toxi/blob/main/CHANGELOG.md)),
 which remains the full documentation hub.
 
+## 3.2.0 - 2026-12-17
+
+- Replaced the regex router with a prefix tree. Dispatch no longer scales with the size of the route table: 500 routes went from 9.27us to 1.92us per request, a 404 among 100 from 4.23us to 0.51us. `regex` is no longer a dependency.
+- Path parameters are strings. They were stored as a `serde_json::Value`, so a segment that parsed as a number became one and `/docs/3.2` read back as `None` through `as_str()`. `PathParams` now holds a `Params`; `Path<T>` deserializes through a hand-written deserializer, so `Path<u32>` still parses and `Path<String>` stops breaking on a numeric segment.
+- A literal route segment now wins over a parameter whatever the registration order. `/users/me` registered after `/users/:id` was unreachable.
+- A `*` before a `:param` no longer shifts the capture indices and mislabels every parameter after it.
+- One accept loop and one runtime per core, sharing the address through `SO_REUSEPORT`, so a connection is served on the thread that accepted it. `Server::workers` controls it; `workers(1)` is the old behaviour.
+- **Toxi's own HTTP/1.1 codec, on by default** (`h1` feature). Buffers live for the connection rather than the request. Anything it does not recognise - an HTTP/2 preface, any request carrying `Upgrade` - goes to hyper with the bytes already read replayed, so HTTP/2 and WebSocket are unaffected. Framing refuses anything ambiguous rather than guessing: `Content-Length` with `Transfer-Encoding`, disagreeing `Content-Length` headers, a `Transfer-Encoding` where chunked is not last. Request bodies are buffered, not streamed.
+- The body is a concrete type rather than a trait object. `BoxBody` stays as an alias, but code that built a body with `Full::new(..).boxed()` must now use `Body::from(bytes)`.
+- `Server::listen` and `::bind` take anything address-like - a port, `"0.0.0.0:8080"`, `"localhost:3000"`, a tuple, a `SocketAddr`. `Server::run` takes the address from `toxi.toml` and the environment.
+- `with_body_limit` does something. It set a field nothing read, so every server accepted a body of any size. A declared `Content-Length` over the limit is refused before a byte is read, and everything else is counted while it streams. Over the limit is a 413.
+- `json!` and a `json` module, so an application can build a response body without adding `serde_json` to its own manifest.
+- Application state is read without a lock. It went through `Arc<RwLock<Extensions>>` and took a read lock on every request; a router with no state now skips the insert entirely.
+- Failed requests are logged where they fail, with the method, path, status and the whole source chain. Routine client disconnects dropped from `warn` to `debug`.
+- `tower-http` is gone - it was pulled in with `features = ["full"]` and never referenced. `tokio`, `hyper` and `hyper-util` are down to the features actually used, and `http3` is no longer a default feature.
+
 ## 3.1.9
 
 - **toxi-core** (`3.1.9`): idle keep-alive connections reap after a
