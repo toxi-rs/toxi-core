@@ -136,7 +136,43 @@ where
     // Nagle off: small JSON responses stall behind delayed ACKs otherwise, at
     // negligible packet cost. A failure here doesn't change the common path.
     let _ = stream.set_nodelay(true);
+
+    // Toxi's own HTTP/1.1 path. A connection that opens with the HTTP/2
+    // preface is handed back to hyper below, so this never costs a protocol.
+    #[cfg(feature = "h1")]
+    let stream = match serving.http_version {
+        HttpVersion::Http1 | HttpVersion::Auto => {
+            let mut stream = stream;
+            let mut service = serving.service.clone();
+            match super::h1::serve(&mut stream, &mut service, serving.max_body_size).await {
+                Ok(super::h1::Outcome::Done) => return,
+                // Not ours: hand hyper the bytes we already read along with
+                // the socket, or it starts reading midway through a request.
+                Ok(super::h1::Outcome::NotOurProtocol(read)) => {
+                    let io = TokioIo::new(super::h1::Rewind::new(read, stream));
+                    serve_with_hyper(io, serving).await;
+                    return;
+                }
+                Err(e) => {
+                    report(&e, serving.http_version);
+                    return;
+                }
+            }
+        }
+        HttpVersion::Http2 => stream,
+    };
+
     let io = TokioIo::new(stream);
+    serve_with_hyper(io, serving).await;
+}
+
+/// hyper serves HTTP/2, upgrades, and everything when the h1 feature is off.
+async fn serve_with_hyper<S, I>(io: TokioIo<I>, serving: Serving<S>)
+where
+    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
 
     let http_version = serving.http_version;
     let service = BodyAdapter::new(serving.service)

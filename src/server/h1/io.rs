@@ -1,0 +1,396 @@
+//! Reading bodies off the wire and writing responses back.
+
+use bytes::{Bytes, BytesMut};
+use http::{HeaderMap, StatusCode};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::parse::Framing;
+
+/// A chunk header longer than this is not a chunk header.
+const MAX_CHUNK_LINE: usize = 32;
+
+/// Why a body could not be read.
+#[derive(Debug)]
+pub(crate) enum BodyError {
+    Io(std::io::Error),
+    /// Chunked encoding that does not decode.
+    Malformed,
+    /// Larger than the server accepts.
+    TooLarge,
+    /// The peer went away mid-body.
+    Incomplete,
+}
+
+impl From<std::io::Error> for BodyError {
+    fn from(e: std::io::Error) -> Self {
+        BodyError::Io(e)
+    }
+}
+
+/// Read a whole request body into memory.
+///
+/// Bodies are buffered rather than streamed. Every extractor collects the body
+/// anyway, and buffering removes a whole class of lifetime and framing bugs
+/// from the connection loop. The limit is what keeps that honest.
+pub(crate) async fn read_body<S>(
+    socket: &mut S,
+    buf: &mut BytesMut,
+    framing: Framing,
+    limit: usize,
+) -> Result<Bytes, BodyError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    match framing {
+        Framing::None => Ok(Bytes::new()),
+        Framing::Length(len) => {
+            if limit > 0 && len > limit {
+                return Err(BodyError::TooLarge);
+            }
+            while buf.len() < len {
+                let before = buf.len();
+                if socket.read_buf(buf).await? == 0 && buf.len() == before {
+                    return Err(BodyError::Incomplete);
+                }
+            }
+            Ok(buf.split_to(len).freeze())
+        }
+        Framing::Chunked => read_chunked(socket, buf, limit).await,
+    }
+}
+
+async fn read_chunked<S>(
+    socket: &mut S,
+    buf: &mut BytesMut,
+    limit: usize,
+) -> Result<Bytes, BodyError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut body = BytesMut::new();
+
+    loop {
+        // chunk-size [;ext] CRLF
+        let line_end = loop {
+            if let Some(i) = find_crlf(buf) {
+                break i;
+            }
+            if buf.len() > MAX_CHUNK_LINE {
+                return Err(BodyError::Malformed);
+            }
+            let before = buf.len();
+            if socket.read_buf(buf).await? == 0 && buf.len() == before {
+                return Err(BodyError::Incomplete);
+            }
+        };
+
+        let line = &buf[..line_end];
+        // A chunk extension after ';' is allowed and ignored.
+        let size_text = line.split(|b| *b == b';').next().unwrap_or(line);
+        let size_text = std::str::from_utf8(size_text)
+            .map_err(|_| BodyError::Malformed)?
+            .trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| BodyError::Malformed)?;
+        buf.advance_past(line_end + 2);
+
+        if size == 0 {
+            // Trailers, then a final CRLF.
+            loop {
+                let end = loop {
+                    if let Some(i) = find_crlf(buf) {
+                        break i;
+                    }
+                    let before = buf.len();
+                    if socket.read_buf(buf).await? == 0 && buf.len() == before {
+                        return Err(BodyError::Incomplete);
+                    }
+                };
+                buf.advance_past(end + 2);
+                if end == 0 {
+                    break;
+                }
+            }
+            return Ok(body.freeze());
+        }
+
+        if limit > 0 && body.len() + size > limit {
+            return Err(BodyError::TooLarge);
+        }
+
+        while buf.len() < size + 2 {
+            let before = buf.len();
+            if socket.read_buf(buf).await? == 0 && buf.len() == before {
+                return Err(BodyError::Incomplete);
+            }
+        }
+        body.extend_from_slice(&buf[..size]);
+        if &buf[size..size + 2] != b"\r\n" {
+            return Err(BodyError::Malformed);
+        }
+        buf.advance_past(size + 2);
+    }
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|w| w == b"\r\n")
+}
+
+/// `BytesMut::advance` without pulling in the Buf trait at every call site.
+trait AdvancePast {
+    fn advance_past(&mut self, n: usize);
+}
+
+impl AdvancePast for BytesMut {
+    fn advance_past(&mut self, n: usize) {
+        use bytes::Buf;
+        self.advance(n);
+    }
+}
+
+/// Write a response head and body into `out`, then flush it to the socket.
+///
+/// `out` is the connection's buffer, reused across requests, so a steady
+/// keep-alive connection does not allocate to answer.
+pub(crate) async fn write_response<S>(
+    socket: &mut S,
+    out: &mut BytesMut,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &[u8],
+    keep_alive: bool,
+    head_only: bool,
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    out.clear();
+    out.extend_from_slice(b"HTTP/1.1 ");
+    out.extend_from_slice(status.as_str().as_bytes());
+    out.extend_from_slice(b" ");
+    out.extend_from_slice(status.canonical_reason().unwrap_or("Unknown").as_bytes());
+    out.extend_from_slice(b"\r\n");
+
+    let mut saw_length = false;
+    for (name, value) in headers {
+        // We decide framing and connection reuse, not the handler.
+        if name == http::header::CONTENT_LENGTH {
+            saw_length = true;
+        }
+        if name == http::header::TRANSFER_ENCODING || name == http::header::CONNECTION {
+            continue;
+        }
+        out.extend_from_slice(name.as_str().as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+
+    if !saw_length && status_allows_body(status) {
+        out.extend_from_slice(b"content-length: ");
+        let mut digits = itoa_buf();
+        out.extend_from_slice(write_usize(&mut digits, body.len()));
+        out.extend_from_slice(b"\r\n");
+    }
+
+    out.extend_from_slice(if keep_alive {
+        b"connection: keep-alive\r\n"
+    } else {
+        b"connection: close\r\n"
+    });
+    out.extend_from_slice(b"\r\n");
+
+    if !head_only && status_allows_body(status) {
+        out.extend_from_slice(body);
+    }
+
+    socket.write_all(out).await?;
+    socket.flush().await
+}
+
+/// 1xx, 204 and 304 carry no body, whatever the handler produced.
+fn status_allows_body(status: StatusCode) -> bool {
+    !(status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED)
+}
+
+fn itoa_buf() -> [u8; 20] {
+    [0; 20]
+}
+
+fn write_usize(buf: &mut [u8; 20], mut value: usize) -> &[u8] {
+    if value == 0 {
+        buf[0] = b'0';
+        return &buf[..1];
+    }
+    let mut i = buf.len();
+    while value > 0 {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    &buf[i..]
+}
+
+/// Does this look like an HTTP/2 connection preface rather than HTTP/1?
+pub(crate) fn looks_like_h2(buf: &[u8]) -> bool {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n";
+    let n = buf.len().min(PREFACE.len());
+    n > 0 && buf[..n] == PREFACE[..n]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn read(raw: &str, framing: Framing, limit: usize) -> Result<Bytes, BodyError> {
+        let mut socket = std::io::Cursor::new(raw.as_bytes().to_vec());
+        let mut buf = BytesMut::new();
+        read_body(&mut socket, &mut buf, framing, limit).await
+    }
+
+    #[tokio::test]
+    async fn a_counted_body_reads_exactly() {
+        let got = read("hello world", Framing::Length(11), 0).await.unwrap();
+        assert_eq!(&got[..], b"hello world");
+    }
+
+    #[tokio::test]
+    async fn a_short_counted_body_is_an_error_not_a_truncation() {
+        assert!(matches!(
+            read("hel", Framing::Length(11), 0).await,
+            Err(BodyError::Incomplete)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_reassembles() {
+        let got = read("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", Framing::Chunked, 0)
+            .await
+            .unwrap();
+        assert_eq!(&got[..], b"hello world");
+    }
+
+    #[tokio::test]
+    async fn chunk_extensions_are_ignored() {
+        let got = read("5;a=b\r\nhello\r\n0\r\n\r\n", Framing::Chunked, 0)
+            .await
+            .unwrap();
+        assert_eq!(&got[..], b"hello");
+    }
+
+    #[tokio::test]
+    async fn trailers_are_consumed() {
+        let got = read("5\r\nhello\r\n0\r\nX-A: 1\r\n\r\n", Framing::Chunked, 0)
+            .await
+            .unwrap();
+        assert_eq!(&got[..], b"hello");
+    }
+
+    #[tokio::test]
+    async fn a_bad_chunk_size_is_refused() {
+        assert!(matches!(
+            read("zz\r\nhello\r\n0\r\n\r\n", Framing::Chunked, 0).await,
+            Err(BodyError::Malformed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_chunk_not_followed_by_crlf_is_refused() {
+        assert!(matches!(
+            read("5\r\nhelloXX0\r\n\r\n", Framing::Chunked, 0).await,
+            Err(BodyError::Malformed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_limit_applies_to_both_framings() {
+        assert!(matches!(
+            read("hello world", Framing::Length(11), 4).await,
+            Err(BodyError::TooLarge)
+        ));
+        assert!(matches!(
+            read("5\r\nhello\r\n0\r\n\r\n", Framing::Chunked, 4).await,
+            Err(BodyError::TooLarge)
+        ));
+    }
+
+    #[tokio::test]
+    async fn no_body_reads_nothing() {
+        let got = read("", Framing::None, 0).await.unwrap();
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn numbers_render_without_allocating() {
+        let mut b = itoa_buf();
+        assert_eq!(write_usize(&mut b, 0), b"0");
+        assert_eq!(write_usize(&mut b, 7), b"7");
+        assert_eq!(write_usize(&mut b, 1234567), b"1234567");
+    }
+
+    #[test]
+    fn the_h2_preface_is_recognised_even_partially() {
+        assert!(looks_like_h2(b"PRI * HTTP/2.0\r\n"));
+        assert!(looks_like_h2(b"PRI"));
+        assert!(!looks_like_h2(b"GET / HTTP/1.1"));
+        assert!(!looks_like_h2(b""));
+    }
+
+    #[tokio::test]
+    async fn a_response_without_a_body_does_not_get_one() {
+        let mut out = BytesMut::new();
+        let mut sink: Vec<u8> = Vec::new();
+        write_response(
+            &mut sink,
+            &mut out,
+            StatusCode::NO_CONTENT,
+            &HeaderMap::new(),
+            b"ignored",
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(sink).unwrap();
+        assert!(text.starts_with("HTTP/1.1 204 No Content\r\n"), "{text}");
+        assert!(!text.contains("ignored"));
+        assert!(!text.contains("content-length"));
+    }
+
+    #[tokio::test]
+    async fn a_head_request_gets_the_length_but_no_body() {
+        let mut out = BytesMut::new();
+        let mut sink: Vec<u8> = Vec::new();
+        write_response(
+            &mut sink,
+            &mut out,
+            StatusCode::OK,
+            &HeaderMap::new(),
+            b"hello",
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(sink).unwrap();
+        assert!(text.contains("content-length: 5"), "{text}");
+        assert!(!text.ends_with("hello"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_handlers_framing_headers_are_not_trusted() {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::TRANSFER_ENCODING, "chunked".parse().unwrap());
+        headers.insert(http::header::CONNECTION, "keep-alive".parse().unwrap());
+        let mut out = BytesMut::new();
+        let mut sink: Vec<u8> = Vec::new();
+        write_response(&mut sink, &mut out, StatusCode::OK, &headers, b"hi", false, false)
+            .await
+            .unwrap();
+        let text = String::from_utf8(sink).unwrap().to_lowercase();
+        assert!(!text.contains("transfer-encoding"), "{text}");
+        assert_eq!(text.matches("connection:").count(), 1, "{text}");
+        assert!(text.contains("connection: close"), "{text}");
+    }
+}

@@ -1,0 +1,165 @@
+//! The h1 codec against a real socket, with a real client.
+#![cfg(feature = "h1")]
+
+use std::net::SocketAddr;
+
+use toxi_core::{Response, Result, Router, Server};
+
+async fn hello() -> Result<Response> {
+    Ok(Response::text("Hello, World!"))
+}
+
+async fn echo(body: toxi_core::extract::Body<Vec<u8>>) -> Result<Response> {
+    Ok(Response::text(String::from_utf8_lossy(&body.0).to_string()))
+}
+
+async fn boom() -> Result<Response> {
+    Err(toxi_core::Error::NotFound("nothing here".into()))
+}
+
+/// Start a server on an ephemeral port and return its address.
+async fn serve() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let mut router = Router::new();
+    router.get("/", hello);
+    router.post("/echo", echo);
+    router.get("/missing", boom);
+
+    tokio::spawn(async move {
+        // one worker, so the test owns the port predictably
+        let _ = Server::new(router).workers(1).listen(addr).await;
+    });
+
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    addr
+}
+
+/// Write a raw request, read everything back.
+async fn raw(addr: SocketAddr, request: &[u8]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    socket.write_all(request).await.unwrap();
+    socket.flush().await.unwrap();
+
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        socket.read_to_end(&mut out),
+    )
+    .await;
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[tokio::test]
+async fn it_answers_a_plain_get() {
+    let addr = serve().await;
+    let got = raw(addr, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+    assert!(got.starts_with("HTTP/1.1 200 OK\r\n"), "{got}");
+    assert!(got.contains("content-length: 13"), "{got}");
+    assert!(got.ends_with("Hello, World!"), "{got}");
+}
+
+#[tokio::test]
+async fn it_reuses_a_keep_alive_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = serve().await;
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+    for _ in 0..3 {
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let n = socket.read(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(text.contains("200 OK"), "{text}");
+        assert!(text.contains("Hello, World!"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn it_reads_a_counted_body() {
+    let addr = serve().await;
+    let got = raw(
+        addr,
+        b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+    )
+    .await;
+    assert!(got.ends_with("hello"), "{got}");
+}
+
+#[tokio::test]
+async fn it_reads_a_chunked_body() {
+    let addr = serve().await;
+    let got = raw(
+        addr,
+        b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+          5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+    )
+    .await;
+    assert!(got.ends_with("hello world"), "{got}");
+}
+
+#[tokio::test]
+async fn a_smuggling_attempt_is_refused() {
+    let addr = serve().await;
+    let got = raw(
+        addr,
+        b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n\
+          0\r\n\r\nGET /missing HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    .await;
+    assert!(got.starts_with("HTTP/1.1 400 Bad Request"), "{got}");
+    // the hidden second request must not have been served
+    assert!(!got.contains("nothing here"), "{got}");
+}
+
+#[tokio::test]
+async fn a_head_request_gets_no_body() {
+    let addr = serve().await;
+    let got = raw(addr, b"HEAD / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+    assert!(got.contains("content-length: 13"), "{got}");
+    assert!(!got.contains("Hello, World!"), "{got}");
+}
+
+#[tokio::test]
+async fn an_error_is_rendered_with_its_status() {
+    let addr = serve().await;
+    let got = raw(addr, b"GET /missing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+    assert!(got.starts_with("HTTP/1.1 404 Not Found"), "{got}");
+    assert!(got.contains("nothing here"), "{got}");
+}
+
+#[tokio::test]
+async fn an_unknown_route_is_a_404() {
+    let addr = serve().await;
+    let got = raw(addr, b"GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+    assert!(got.starts_with("HTTP/1.1 404"), "{got}");
+}
+
+#[tokio::test]
+async fn pipelined_requests_are_both_answered() {
+    let addr = serve().await;
+    let got = raw(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(got.matches("200 OK").count(), 2, "{got}");
+}
+
+#[tokio::test]
+async fn http_10_closes_unless_it_asks_not_to() {
+    let addr = serve().await;
+    let got = raw(addr, b"GET / HTTP/1.0\r\nHost: x\r\n\r\n").await;
+    assert!(got.contains("connection: close"), "{got}");
+}

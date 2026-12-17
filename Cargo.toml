@@ -14,6 +14,7 @@ async-trait = "0.1.89"
 bytes = "1.11.0"
 futures-util = "0.3.31"
 http = "1.4.0"
+httparse = { version = "1", optional = true }
 http-body-util = "0.1.3"
 http-body = "1"
 hyper = { version = "1.8.1", features = ["server", "http1", "http2"] }
@@ -114,6 +115,10 @@ optional = true
 
 [features]
 default = []
+
+# Toxi's own HTTP/1.1 codec. Opt-in while it earns trust; hyper stays the
+# default and still handles HTTP/2 either way.
+h1 = ["dep:httparse"]
 http3 = ["h3", "quinn", "h3-quinn"]
 
 # Local development builds against the tree, not the registry. A patch
@@ -121,8 +126,10 @@ http3 = ["h3", "quinn", "h3-quinn"]
 # not follow the crate into anyone else's build - unlike a path on the
 # dependency itself, which makes the crate unusable as a git dependency.
 
-# Only toxi-config, which does not depend back on this crate. The sibling
-# crates in dev-dependencies (benches) do, and patching them pulls in a second
-# toxi-core from the registry alongside this one.
+# Only the siblings that do not depend back on this crate. The others are
+# dev-dependencies for benches, and patching them pulls a second toxi-core in
+# from the registry alongside this one.
 [patch.crates-io]
 toxi-config = { path = "../toxi-config" }
+toxi-db = { path = "../toxi-db" }
+toxi-macros = { path = "../toxi-macros" }

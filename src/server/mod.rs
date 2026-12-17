@@ -55,6 +55,8 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 
 mod accept;
+#[cfg(feature = "h1")]
+mod h1;
 mod adapter;
 
 pub use adapter::BodyAdapter;
