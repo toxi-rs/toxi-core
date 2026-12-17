@@ -1,4 +1,4 @@
-# Changelog — `toxi-core`
+# Changelog: `toxi-core`
 
 Per-crate history extracted from the monolith changelog
 ([meshackbahati/toxi](https://github.com/meshackbahati/toxi/blob/main/CHANGELOG.md)),
@@ -98,7 +98,7 @@ which remains the full documentation hub.
 
 ## 3.1.4
 
-- **toxi-core** `3.1.2` and `3.1.3` — these versions contained a broken BodyAdapter that
+- **toxi-core** `3.1.2` and `3.1.3` contained a broken BodyAdapter that
   intercepted all WebSocket upgrades with a no-op handler, silently dropping all WS
   connections. Users should upgrade directly to `3.1.4`.
 
@@ -108,15 +108,15 @@ which remains the full documentation hub.
   handler. WS upgrades now pass through to the router, allowing route handlers (agent,
   sandbox terminal) to receive the `OnUpgrade` future from hyper's request extensions and
   manage their own connection lifecycle. Previously, all WS connections were silently dropped.
-- **toxi-core**: Removed `hyper_tungstenite` default WS upgrade path from BodyAdapter — route
+- **toxi-core**: Removed `hyper_tungstenite` default WS upgrade path from BodyAdapter. Route
   handlers using `WebSocketUpgrade` extractor now correctly receive the upgrade future.
-- **toxi-core**: Added structured logging via the `log` crate — BodyAdapter now emits
+- **toxi-core**: Added structured logging via the `log` crate. BodyAdapter now emits
   `info!`/`warn!`/`error!` messages for WebSocket upgrade attempts, route dispatch, and
   connection lifecycle events.
 
 ## 3.1.4
 
-- **toxi-core**: WebSocket integration tests — `tests/websocket.rs` covers:
+- **toxi-core**: WebSocket integration tests in `tests/websocket.rs` cover:
   - WS upgrade handshake via `WebSocketUpgrade` extractor
   - Message round-trip (echo server)
   - Connection close handling
