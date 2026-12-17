@@ -114,10 +114,10 @@ version = "0.0.10"
 optional = true
 
 [features]
-default = []
+# Toxi's own HTTP/1.1 codec is on. hyper still serves HTTP/2 and anything
+# asking to upgrade, so turning h1 off falls back to hyper for everything.
+default = ["h1"]
 
-# Toxi's own HTTP/1.1 codec. Opt-in while it earns trust; hyper stays the
-# default and still handles HTTP/2 either way.
 h1 = ["dep:httparse"]
 http3 = ["h3", "quinn", "h3-quinn"]
 
