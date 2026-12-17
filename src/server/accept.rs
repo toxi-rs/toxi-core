@@ -216,7 +216,8 @@ where
     serve_with_hyper(io, serving).await;
 }
 
-// hyper defaults to 1 MiB each, so ~2 MiB a connection before any request.
+// Flow-control credit, not buffers: this bounds how much a peer may have
+// in flight per stream, it does not change idle connection memory.
 const H2_STREAM_WINDOW: u32 = 256 * 1024;
 const H2_CONNECTION_WINDOW: u32 = 1024 * 1024;
 

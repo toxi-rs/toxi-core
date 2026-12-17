@@ -29,9 +29,13 @@ use crate::types::{Body, ToxiRequest, ToxiResponse};
 /// Read and write buffers start here and grow if a connection needs it.
 const BUFFER: usize = 8 * 1024;
 
-/// Buffers above this are returned to `BUFFER` between requests, so one big
-/// request does not leave its allocation on an idle connection.
+/// Buffers above this are returned to `BUFFER`, but only once a connection
+/// has gone quiet. Shrinking after every large request costs more than the
+/// memory is worth when they arrive back to back.
 const BUFFER_HIGH_WATER: usize = 64 * 1024;
+
+/// Consecutive small requests before an oversized buffer is handed back.
+const SHRINK_AFTER: u8 = 4;
 
 /// The head of a request may not exceed this.
 const MAX_HEAD: usize = 64 * 1024;
@@ -62,6 +66,7 @@ where
 {
     let mut read = BytesMut::with_capacity(BUFFER);
     let mut write = BytesMut::with_capacity(BUFFER);
+    let mut small_runs: u8 = 0;
 
     loop {
         // Fill until we have a whole head, or the peer stops talking.
@@ -192,10 +197,21 @@ where
             return Ok(Outcome::Done);
         }
 
-        if read.capacity() > BUFFER_HIGH_WATER && read.is_empty() {
-            read = BytesMut::with_capacity(BUFFER);
-        }
-        if write.capacity() > BUFFER_HIGH_WATER {
+        // A connection that keeps sending large requests keeps its buffers:
+        // reallocating between them costs far more than holding them.
+        let oversized = read.capacity() > BUFFER_HIGH_WATER || write.capacity() > BUFFER_HIGH_WATER;
+        let was_small = bytes.len() <= BUFFER_HIGH_WATER;
+        small_runs = if oversized && was_small {
+            small_runs.saturating_add(1)
+        } else {
+            0
+        };
+
+        if small_runs >= SHRINK_AFTER {
+            small_runs = 0;
+            if read.is_empty() {
+                read = BytesMut::with_capacity(BUFFER);
+            }
             write = BytesMut::with_capacity(BUFFER);
         }
     }
