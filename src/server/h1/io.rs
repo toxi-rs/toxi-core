@@ -6,7 +6,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::parse::Framing;
 
-/// A chunk header longer than this is not a chunk header.
+/// A chunk header longer than this is not a chunk header. It bounds the
+/// extension too, which we skip but still have to read.
 const MAX_CHUNK_LINE: usize = 32;
 /// Every trailer after the final chunk, together. Trailers are rare and
 /// small; without a bound the loop below reads until the peer sends a CRLF,
@@ -88,13 +89,16 @@ where
             }
         };
 
+        // The loop above only bounds a line it is still waiting for. A line
+        // that arrived whole, extension and all, is measured here.
+        if line_end > MAX_CHUNK_LINE {
+            return Err(BodyError::Malformed);
+        }
+
         let line = &buf[..line_end];
         // A chunk extension after ';' is allowed and ignored.
         let size_text = line.split(|b| *b == b';').next().unwrap_or(line);
-        let size_text = std::str::from_utf8(size_text)
-            .map_err(|_| BodyError::Malformed)?
-            .trim();
-        let size = usize::from_str_radix(size_text, 16).map_err(|_| BodyError::Malformed)?;
+        let size = chunk_size(size_text).ok_or(BodyError::Malformed)?;
         buf.advance_past(line_end + 2);
 
         if size == 0 {
@@ -153,6 +157,26 @@ where
     }
 }
 
+/// chunk-size is 1*HEXDIG and nothing else. `from_str_radix` also takes a
+/// leading `+`, and `trim` took surrounding space: a proxy that reads either
+/// of those differently is how a second request gets smuggled past it.
+fn chunk_size(text: &[u8]) -> Option<usize> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut size: usize = 0;
+    for byte in text {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => return None,
+        };
+        size = size.checked_mul(16)?.checked_add(digit as usize)?;
+    }
+    Some(size)
+}
+
 fn find_crlf(buf: &[u8]) -> Option<usize> {
     find_crlf_from(buf, 0)
 }
@@ -206,8 +230,14 @@ where
 
     let mut saw_length = false;
     for (name, value) in headers {
-        // We decide framing and connection reuse, not the handler.
+        // We decide framing and connection reuse, not the handler. A length
+        // that disagrees with the body would leave the next response on a
+        // keep-alive connection starting mid-body. HEAD sends no body, so
+        // there its length is the handler's to state.
         if name == http::header::CONTENT_LENGTH {
+            if !head_only {
+                continue;
+            }
             saw_length = true;
         }
         if name == http::header::TRANSFER_ENCODING || name == http::header::CONNECTION {
@@ -426,5 +456,55 @@ mod tests {
         assert!(!text.contains("transfer-encoding"), "{text}");
         assert_eq!(text.matches("connection:").count(), 1, "{text}");
         assert!(text.contains("connection: close"), "{text}");
+    }
+
+    /// The connection buffer is 8KiB, so a whole chunk line usually arrives
+    /// in one read with its CRLF. The size-line loop only bounds a line it is
+    /// still waiting for, so this is the path that has to be bounded too.
+    async fn read_buffered(raw: &[u8], limit: usize) -> Result<Bytes, BodyError> {
+        let mut socket = std::io::Cursor::new(raw.to_vec());
+        let mut buf = BytesMut::with_capacity(8 * 1024);
+        read_body(&mut socket, &mut buf, Framing::Chunked, limit).await
+    }
+
+    #[tokio::test]
+    async fn a_long_chunk_extension_is_refused() {
+        let raw = format!("5;{}=1\r\nhello\r\n0\r\n\r\n", "a".repeat(2000));
+        assert!(matches!(
+            read_buffered(raw.as_bytes(), 0).await,
+            Err(BodyError::Malformed)
+        ));
+    }
+
+    /// chunk-size is 1*HEXDIG. Anything our hex parser is more generous about
+    /// than a proxy in front of us is a way to smuggle a body past it.
+    #[tokio::test]
+    async fn a_chunk_size_must_be_plain_hex_digits() {
+        for bad in ["+5", " 5", "5 ", "\t5", "0x5", "-5", ""] {
+            let raw = format!("{bad}\r\nhello\r\n0\r\n\r\n");
+            assert!(
+                read_buffered(raw.as_bytes(), 0).await.is_err(),
+                "accepted chunk size {bad:?}"
+            );
+        }
+        // Leading zeros are legal.
+        let got = read_buffered(b"00005\r\nhello\r\n0\r\n\r\n", 0).await.unwrap();
+        assert_eq!(&got[..], b"hello");
+    }
+
+    /// A handler that states a length its body does not match would leave the
+    /// next response on the connection starting mid-body.
+    #[tokio::test]
+    async fn a_handlers_content_length_does_not_frame_the_response() {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::CONTENT_LENGTH, "100".parse().unwrap());
+        let mut out = BytesMut::new();
+        let mut sink: Vec<u8> = Vec::new();
+        write_response(&mut sink, &mut out, StatusCode::OK, &headers, b"hi", true, false)
+            .await
+            .unwrap();
+        let text = String::from_utf8(sink).unwrap().to_lowercase();
+        assert_eq!(text.matches("content-length:").count(), 1, "{text}");
+        assert!(text.contains("content-length: 2"), "{text}");
     }
 }

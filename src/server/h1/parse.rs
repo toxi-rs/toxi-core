@@ -49,6 +49,12 @@ pub(crate) enum Refused {
     HeadTooLarge,
     /// No Host on HTTP/1.1, or more than one. RFC 9112 3.2.
     BadHost,
+    /// A request-target in no form we accept for this method.
+    BadTarget,
+    /// Absolute-form target and Host name different hosts. RFC 9112 3.2.2.
+    HostMismatch,
+    /// A body on a method that may not have one.
+    BodyNotAllowed,
 }
 
 impl Refused {
@@ -61,6 +67,9 @@ impl Refused {
             Refused::UnsupportedEncoding => "unsupported Transfer-Encoding",
             Refused::HeadTooLarge => "request head too large",
             Refused::BadHost => "missing or repeated Host header",
+            Refused::BadTarget => "invalid request target",
+            Refused::HostMismatch => "request target and Host disagree",
+            Refused::BodyNotAllowed => "body not allowed on this method",
         }
     }
 }
@@ -94,11 +103,13 @@ pub(crate) fn parse(buf: &[u8], max_head: usize) -> Result<Option<Parsed>, Refus
         .method
         .and_then(|m| Method::from_bytes(m.as_bytes()).ok())
         .ok_or(Refused::Malformed)?;
-    let uri: Uri = req
-        .path
-        .ok_or(Refused::Malformed)?
-        .parse()
-        .map_err(|_| Refused::Malformed)?;
+    // There is no tunnel here to hand anyone, and a 2xx is how a client is
+    // told it has one. Authority-form has no other use, so it goes too.
+    if method == Method::CONNECT {
+        return Err(Refused::BadTarget);
+    }
+    let target = req.path.ok_or(Refused::Malformed)?;
+    let uri: Uri = target.parse().map_err(|_| Refused::Malformed)?;
     // httparse only ever reports 0 or 1 here, meaning 1.0 or 1.1.
     let version = match req.version {
         Some(0) => Version::HTTP_10,
@@ -113,12 +124,40 @@ pub(crate) fn parse(buf: &[u8], max_head: usize) -> Result<Option<Parsed>, Refus
         map.append(name, value);
     }
 
+    // RFC 9112 3.2: an origin-form target for everything, `*` for OPTIONS,
+    // and the absolute form, which carries its own authority.
+    let authority = match target.as_bytes().first() {
+        Some(b'/') => None,
+        Some(b'*') if target.len() == 1 && method == Method::OPTIONS => None,
+        _ => Some(absolute_authority(&uri)?),
+    };
+
     // RFC 9112 3.2: exactly one Host on HTTP/1.1. Two is a smuggling and
     // cache-poisoning primitive, because a proxy in front may route on the
     // one we did not use.
     let hosts = map.get_all(http::header::HOST).iter().count();
-    if hosts > 1 || (hosts == 0 && version == Version::HTTP_11) {
+    if hosts > 1 || (hosts == 0 && version == Version::HTTP_11 && authority.is_none()) {
         return Err(Refused::BadHost);
+    }
+
+    // RFC 9112 3.2.2 says the absolute form wins and Host is to be ignored.
+    // Ignoring it is not enough on its own: a proxy in front routed on Host,
+    // so a Host that says something else means it and we are serving two
+    // different requests. Refuse that, and fill Host in when it is absent so
+    // nothing downstream reads the two apart.
+    if let Some(authority) = authority {
+        match map.get(http::header::HOST) {
+            Some(host) => {
+                if !same_host(host.as_bytes(), authority.as_str().as_bytes(), uri.scheme()) {
+                    return Err(Refused::HostMismatch);
+                }
+            }
+            None => {
+                let value = HeaderValue::from_str(authority.as_str())
+                    .map_err(|_| Refused::Malformed)?;
+                map.insert(http::header::HOST, value);
+            }
+        }
     }
 
     let framing = framing_of(&map, &method)?;
@@ -140,8 +179,43 @@ pub(crate) fn parse(buf: &[u8], max_head: usize) -> Result<Option<Parsed>, Refus
     }))
 }
 
+/// The authority of an absolute-form target, if we serve that scheme at all.
+fn absolute_authority(uri: &Uri) -> Result<&http::uri::Authority, Refused> {
+    let scheme = uri.scheme().ok_or(Refused::BadTarget)?;
+    if *scheme != http::uri::Scheme::HTTP && *scheme != http::uri::Scheme::HTTPS {
+        return Err(Refused::BadTarget);
+    }
+    uri.authority().ok_or(Refused::BadTarget)
+}
+
+/// The same host, with or without the scheme's default port spelled out.
+fn same_host(host: &[u8], authority: &[u8], scheme: Option<&http::uri::Scheme>) -> bool {
+    if host.eq_ignore_ascii_case(authority) {
+        return true;
+    }
+    let default: &[u8] = if scheme == Some(&http::uri::Scheme::HTTPS) {
+        b":443"
+    } else {
+        b":80"
+    };
+    strip(host, default).eq_ignore_ascii_case(strip(authority, default))
+}
+
+fn strip<'a>(value: &'a [u8], suffix: &[u8]) -> &'a [u8] {
+    value.strip_suffix(suffix).unwrap_or(value)
+}
+
 /// Decide where the body ends, refusing anything ambiguous.
 fn framing_of(headers: &HeaderMap, method: &Method) -> Result<Framing, Refused> {
+    let framing = framing_headers(headers)?;
+    // RFC 9110 9.3.8: no content in a TRACE. Nothing legitimate sends one.
+    if *method == Method::TRACE && !matches!(framing, Framing::None | Framing::Length(0)) {
+        return Err(Refused::BodyNotAllowed);
+    }
+    Ok(framing)
+}
+
+fn framing_headers(headers: &HeaderMap) -> Result<Framing, Refused> {
     let has_te = headers.contains_key(http::header::TRANSFER_ENCODING);
     let mut lengths = headers.get_all(http::header::CONTENT_LENGTH).iter();
     let first_len = lengths.next();
@@ -151,18 +225,25 @@ fn framing_of(headers: &HeaderMap, method: &Method) -> Result<Framing, Refused> 
     }
 
     if has_te {
-        // Only `chunked`, and only as the last encoding. Anything else and we
-        // do not know where the body ends.
-        let value = headers
-            .get(http::header::TRANSFER_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .ok_or(Refused::UnsupportedEncoding)?;
-        let last = value
-            .rsplit(',')
-            .next()
-            .map(str::trim)
-            .ok_or(Refused::UnsupportedEncoding)?;
-        if !last.eq_ignore_ascii_case("chunked") {
+        // Only `chunked`, only once, and only as the last encoding. Every
+        // Transfer-Encoding line is one field list (RFC 9112 6.1), so a
+        // second line continues the first rather than replacing it.
+        let mut chunked = 0usize;
+        let mut last_chunked = false;
+        for value in headers.get_all(http::header::TRANSFER_ENCODING) {
+            let text = value.to_str().map_err(|_| Refused::UnsupportedEncoding)?;
+            for token in text.split(',') {
+                let token = token.trim();
+                if token.is_empty() {
+                    return Err(Refused::UnsupportedEncoding);
+                }
+                last_chunked = token.eq_ignore_ascii_case("chunked");
+                if last_chunked {
+                    chunked += 1;
+                }
+            }
+        }
+        if !last_chunked || chunked != 1 {
             return Err(Refused::UnsupportedEncoding);
         }
         return Ok(Framing::Chunked);
@@ -180,7 +261,6 @@ fn framing_of(headers: &HeaderMap, method: &Method) -> Result<Framing, Refused> 
     }
 
     // No framing headers. GET and friends simply have no body.
-    let _ = method;
     Ok(Framing::None)
 }
 
@@ -348,5 +428,100 @@ mod tests {
             .unwrap();
         let all: Vec<_> = got.headers.get_all("x-a").iter().collect();
         assert_eq!(all.len(), 2);
+    }
+
+    /// RFC 9112 3.2.2. The absolute form outranks Host, so a target and a
+    /// Host that disagree leave us and anything in front of us routing
+    /// different requests.
+    #[test]
+    fn an_absolute_target_that_disagrees_with_host_is_refused() {
+        let err = p("GET http://evil.example/admin HTTP/1.1\r\nHost: good.example\r\n\r\n")
+            .unwrap_err();
+        assert_eq!(err, Refused::HostMismatch);
+    }
+
+    #[test]
+    fn an_absolute_target_that_agrees_is_served() {
+        let got = p("GET http://good.example/admin HTTP/1.1\r\nHost: good.example\r\n\r\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.uri.path(), "/admin");
+        assert_eq!(got.headers.get(http::header::HOST).unwrap(), "good.example");
+
+        // The default port is not a disagreement.
+        assert!(p("GET http://good.example:80/ HTTP/1.1\r\nHost: good.example\r\n\r\n")
+            .unwrap()
+            .is_some());
+        assert!(p("GET https://good.example/ HTTP/1.1\r\nHost: good.example:443\r\n\r\n")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn an_absolute_target_supplies_the_host_when_there_is_none() {
+        let got = p("GET http://good.example/admin HTTP/1.1\r\n\r\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.headers.get(http::header::HOST).unwrap(), "good.example");
+    }
+
+    #[test]
+    fn a_target_in_no_known_form_is_refused() {
+        for bad in ["ftp://good.example/x", "foo", "good.example:443"] {
+            let raw = format!("GET {bad} HTTP/1.1\r\nHost: good.example\r\n\r\n");
+            assert_eq!(p(&raw).unwrap_err(), Refused::BadTarget, "accepted {bad:?}");
+        }
+        // No authority to take Host's place; the Uri parser gets this one.
+        assert!(p("GET http:///admin HTTP/1.1\r\nHost: good.example\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn asterisk_is_for_options_only() {
+        assert!(p("OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n").unwrap().is_some());
+        assert_eq!(
+            p("GET * HTTP/1.1\r\nHost: x\r\n\r\n").unwrap_err(),
+            Refused::BadTarget
+        );
+    }
+
+    /// We cannot tunnel, and a 2xx to CONNECT is a client's signal that we did.
+    #[test]
+    fn connect_is_refused() {
+        assert_eq!(
+            p("CONNECT good.example:443 HTTP/1.1\r\nHost: good.example:443\r\n\r\n").unwrap_err(),
+            Refused::BadTarget
+        );
+    }
+
+    /// RFC 9112 6.1: the field list is the whole list, however many lines it
+    /// came on. `chunked` on the first line and `gzip` on the second is
+    /// `chunked, gzip`, which does not say where the body ends.
+    #[test]
+    fn transfer_encoding_split_over_two_headers_is_still_one_list() {
+        let err = p("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n")
+            .unwrap_err();
+        assert_eq!(err, Refused::UnsupportedEncoding);
+
+        let ok = p("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.framing, Framing::Chunked);
+
+        // chunked twice is applied twice, which nobody means.
+        assert!(p("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, chunked\r\n\r\n").is_err());
+    }
+
+    /// RFC 9110 9.3.8: a client must not send content in a TRACE.
+    #[test]
+    fn trace_may_not_carry_a_body() {
+        assert_eq!(
+            p("TRACE / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n").unwrap_err(),
+            Refused::BodyNotAllowed
+        );
+        assert_eq!(
+            p("TRACE / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap_err(),
+            Refused::BodyNotAllowed
+        );
+        assert!(p("TRACE / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n").unwrap().is_some());
     }
 }
