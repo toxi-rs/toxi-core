@@ -133,9 +133,10 @@ where
             .and_then(|v| v.to_str().ok())
             .map(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
             .unwrap_or(false);
-        let accepts_html = req.headers().get(hyper::header::ACCEPT)
-            .map(|h| h.to_str().unwrap_or("").contains("text/html"))
-            .unwrap_or(false);
+        // Only the development error page cares, so the Accept header is only
+        // scanned when there is going to be one. This used to run a substring
+        // search over Accept on every request in production.
+        let accept = in_development().then(|| req.headers().get(hyper::header::ACCEPT).cloned());
 
         if is_ws_upgrade {
             log::info!("WebSocket upgrade: {} {}", req.method(), req.uri().path());
@@ -167,7 +168,10 @@ where
                 Err(error) => {
                     log_failure(&method, &uri, &error);
 
-                    if in_development() && accepts_html && error.is_server_error() {
+                    let accepts_html = accept.flatten().is_some_and(|h| {
+                        h.to_str().unwrap_or("").contains("text/html")
+                    });
+                    if accepts_html && error.is_server_error() {
                         use bytes::Bytes;
                         use http_body_util::Full;
                         use hyper::header::{CONTENT_TYPE, SERVER};
