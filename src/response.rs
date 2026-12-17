@@ -1,6 +1,5 @@
 use crate::types::ToxiResponse;
 use crate::error::Error;
-use http_body_util::{Full, BodyExt};
 use bytes::Bytes;
 use hyper::Response;
 use hyper::header::{HeaderValue, CONTENT_TYPE, SERVER};
@@ -26,7 +25,7 @@ impl ToxiResponse {
                 let res = Response::builder()
                     .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
                     .header(SERVER, HeaderValue::from_static(SERVER_HEADER_VALUE))
-                    .body(Full::new(Bytes::from(json_bytes)).map_err(|e| match e {}).boxed())
+                    .body(crate::types::Body::from(Bytes::from(json_bytes)))
                     .unwrap();
                 Self(res)
             },
@@ -35,7 +34,7 @@ impl ToxiResponse {
                     .status(StatusCode::INTERNAL_SERVER_ERROR)
                     .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
                     .header(SERVER, HeaderValue::from_static(SERVER_HEADER_VALUE))
-                    .body(Full::new(Bytes::from("{\"error\":\"Internal Server Error\"}".as_bytes().to_vec())).map_err(|e| match e {}).boxed())
+                    .body(crate::types::Body::from(Bytes::from("{\"error\":\"Internal Server Error\"}".as_bytes().to_vec())))
                     .unwrap();
                 Self(res)
             },
@@ -64,7 +63,7 @@ impl ToxiResponse {
         let res = Response::builder()
             .header(CONTENT_TYPE, HeaderValue::from_static("text/html"))
             .header(SERVER, HeaderValue::from_static(SERVER_HEADER_VALUE))
-            .body(Full::new(Bytes::from(body.into())).map_err(|e| match e {}).boxed())
+            .body(crate::types::Body::from(Bytes::from(body.into())))
             .unwrap();
         Self(res)
     }
@@ -74,7 +73,7 @@ impl ToxiResponse {
         let res = Response::builder()
             .header(CONTENT_TYPE, HeaderValue::from_static("text/plain"))
             .header(SERVER, HeaderValue::from_static(SERVER_HEADER_VALUE))
-            .body(Full::new(Bytes::from(body.into())).map_err(|e| match e {}).boxed())
+            .body(crate::types::Body::from(Bytes::from(body.into())))
             .unwrap();
         Self(res)
     }
@@ -84,7 +83,7 @@ impl ToxiResponse {
         let res = Response::builder()
             .status(StatusCode::OK)
             .header(SERVER, HeaderValue::from_static(SERVER_HEADER_VALUE))
-            .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())
+            .body(crate::types::Body::empty())
             .unwrap();
         Self(res)
     }
@@ -94,7 +93,7 @@ impl ToxiResponse {
         let res = Response::builder()
             .status(StatusCode::NO_CONTENT)
             .header(SERVER, HeaderValue::from_static(SERVER_HEADER_VALUE))
-            .body(Full::new(Bytes::new()).map_err(|e| match e {}).boxed())
+            .body(crate::types::Body::empty())
             .unwrap();
         Self(res)
     }
@@ -114,7 +113,7 @@ impl From<Error> for ToxiResponse {
             .status(status)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .header(SERVER, HeaderValue::from_static(SERVER_HEADER_VALUE))
-            .body(Full::new(Bytes::from(json_bytes)).map_err(|e| match e {}).boxed())
+            .body(crate::types::Body::from(Bytes::from(json_bytes)))
             .unwrap();
         Self(res)
     }

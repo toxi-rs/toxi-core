@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use http::HeaderValue;
-use http_body_util::BodyExt;
 use tower_service::Service;
 
 use crate::error::Error;
@@ -148,7 +147,9 @@ where
         let uri = req.uri().clone();
         let max_body_size = self.max_body_size;
 
-        let mut req = req.map(|b| b.boxed());
+        // hyper's body goes through as-is. it used to be boxed here, which
+        // was an allocation on every request before anything happened.
+        let mut req = req.map(crate::types::Body::incoming);
         if max_body_size > 0 {
             req.extensions_mut()
                 .insert(crate::extract::BodyLimit(max_body_size));
@@ -173,7 +174,7 @@ where
                     });
                     if accepts_html && error.is_server_error() {
                         use bytes::Bytes;
-                        use http_body_util::Full;
+                        
                         use hyper::header::{CONTENT_TYPE, SERVER};
                         
                         let html = crate::error::render_ignition_error(&error);
@@ -182,7 +183,7 @@ where
                             .status(error.status_code())
                             .header(CONTENT_TYPE, "text/html; charset=utf-8")
                             .header(SERVER, crate::response::SERVER_HEADER_VALUE)
-                            .body(Full::new(Bytes::from(html)).map_err(|e| match e {}).boxed())
+                            .body(crate::types::Body::from(Bytes::from(html)))
                             .unwrap();
                         
                         // Add CORS headers to error responses too

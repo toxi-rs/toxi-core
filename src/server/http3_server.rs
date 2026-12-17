@@ -117,7 +117,7 @@ where
         let (parts, _) = h3_request.into_parts();
 
         // For simplicity, we'll create a basic request body
-        let body = http_body_util::Full::new(Bytes::new()).map_err(|e| match e {}).boxed();
+        let body = http_body_util::crate::types::Body::empty();
         
         let toxi_req = Request::from_parts(parts, body);
 

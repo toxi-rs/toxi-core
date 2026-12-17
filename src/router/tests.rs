@@ -479,10 +479,7 @@ async fn test_no_cors_when_not_configured() {
 use crate::extract::Body;
 
 fn sized_body(bytes: usize) -> BoxBody {
-    use http_body_util::{BodyExt, Full};
-    Full::new(bytes::Bytes::from(vec![b'x'; bytes]))
-        .map_err(|e: std::convert::Infallible| match e {})
-        .boxed()
+    BoxBody::from(vec![b'x'; bytes])
 }
 
 async fn post_with_limit(limit: Option<usize>, declared: Option<usize>, actual: usize) -> Result<ToxiResponse> {

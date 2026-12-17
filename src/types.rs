@@ -2,14 +2,135 @@ use http_body_util::combinators::BoxBody as HttpBoxBody;
 use bytes::Bytes;
 use hyper::{Request, Response};
 
-/// Boxed HTTP body type used throughout Toxi.
+/// The body carried by every Toxi request and response.
 ///
-/// Wraps `http_body_util::combinators::BoxBody` with concrete type parameters
-/// for `Bytes` as the data chunk type and `hyper::Error` as the error type.
-pub type BoxBody = HttpBoxBody<Bytes, hyper::Error>;
+/// This used to be `BoxBody`, a trait object, which meant hyper's incoming body
+/// was boxed on the way in and every response body was boxed on the way out -
+/// two heap allocations per request before a handler did anything. The common
+/// cases are an empty body, some bytes we already have, or hyper's own stream,
+/// so they are variants instead. `Boxed` is still there for anything else.
+#[derive(Default)]
+pub enum Body {
+    /// No body at all.
+    #[default]
+    Empty,
+    /// Bytes already in hand, handed over in one frame.
+    Full(Option<Bytes>),
+    /// Hyper's incoming request body, passed through untouched.
+    Incoming(hyper::body::Incoming),
+    /// Anything else, for the cases the variants above do not cover.
+    Boxed(HttpBoxBody<Bytes, hyper::Error>),
+}
 
-/// Alias for [`BoxBody`], the body type carried by [`ToxiRequest`].
-pub type ToxiBody = HttpBoxBody<Bytes, hyper::Error>;
+impl Body {
+    /// An empty body.
+    pub fn empty() -> Self {
+        Body::Empty
+    }
+
+    /// Hyper's incoming body, without boxing it.
+    pub fn incoming(body: hyper::body::Incoming) -> Self {
+        Body::Incoming(body)
+    }
+
+    /// Wrap any other body. Allocates; the variants above do not.
+    pub fn new<B>(body: B) -> Self
+    where
+        B: http_body::Body<Data = Bytes, Error = hyper::Error> + Send + Sync + 'static,
+    {
+        use http_body_util::BodyExt;
+        Body::Boxed(body.boxed())
+    }
+}
+
+
+
+impl From<Bytes> for Body {
+    fn from(bytes: Bytes) -> Self {
+        Body::Full(Some(bytes))
+    }
+}
+
+impl From<Vec<u8>> for Body {
+    fn from(bytes: Vec<u8>) -> Self {
+        Body::Full(Some(Bytes::from(bytes)))
+    }
+}
+
+impl From<String> for Body {
+    fn from(text: String) -> Self {
+        Body::Full(Some(Bytes::from(text)))
+    }
+}
+
+impl From<&'static str> for Body {
+    fn from(text: &'static str) -> Self {
+        Body::Full(Some(Bytes::from_static(text.as_bytes())))
+    }
+}
+
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Body::Empty => f.write_str("Body::Empty"),
+            Body::Full(b) => write!(f, "Body::Full({} bytes)", b.as_ref().map_or(0, |b| b.len())),
+            Body::Incoming(_) => f.write_str("Body::Incoming"),
+            Body::Boxed(_) => f.write_str("Body::Boxed"),
+        }
+    }
+}
+
+impl http_body::Body for Body {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>>
+    {
+        use std::task::Poll;
+        match self.get_mut() {
+            Body::Empty => Poll::Ready(None),
+            Body::Full(slot) => match slot.take() {
+                Some(bytes) if !bytes.is_empty() => {
+                    let frame = http_body::Frame::data(bytes);
+                    let ok = std::result::Result::<http_body::Frame<Bytes>, hyper::Error>::Ok(frame);
+                    Poll::Ready(Some(ok))
+                }
+                _ => Poll::Ready(None),
+            },
+            Body::Incoming(inner) => std::pin::Pin::new(inner).poll_frame(cx),
+            Body::Boxed(inner) => std::pin::Pin::new(inner).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Body::Empty => true,
+            Body::Full(slot) => slot.as_ref().is_none_or(|b| b.is_empty()),
+            Body::Incoming(inner) => inner.is_end_stream(),
+            Body::Boxed(inner) => inner.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        match self {
+            Body::Empty => http_body::SizeHint::with_exact(0),
+            Body::Full(slot) => {
+                http_body::SizeHint::with_exact(slot.as_ref().map_or(0, |b| b.len()) as u64)
+            }
+            Body::Incoming(inner) => inner.size_hint(),
+            Body::Boxed(inner) => inner.size_hint(),
+        }
+    }
+}
+
+/// The old name for [`Body`], kept so existing code keeps compiling.
+pub type BoxBody = Body;
+
+/// Alias for [`Body`], the body type carried by [`ToxiRequest`].
+pub type ToxiBody = Body;
 
 /// The Toxi HTTP request type.
 ///

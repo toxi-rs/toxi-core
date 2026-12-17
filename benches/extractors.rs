@@ -42,10 +42,7 @@ fn rt() -> tokio::runtime::Runtime {
 }
 
 fn body_req(method: &Method, uri: &str, content_type: &str, bytes: &[u8]) -> ToxiRequest {
-    use http_body_util::{BodyExt, Full};
-    let body = Full::new(bytes::Bytes::copy_from_slice(bytes))
-        .map_err(|e| match e {})
-        .boxed();
+    let body = toxi_core::types::Body::from(bytes::Bytes::copy_from_slice(bytes));
     http::Request::builder()
         .method(method.clone())
         .uri(uri)

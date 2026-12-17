@@ -32,10 +32,7 @@ fn empty_req(path: &str) -> ToxiRequest {
 }
 
 fn json_post_req(payload: &[u8]) -> ToxiRequest {
-    use http_body_util::{BodyExt, Full};
-    let body = Full::new(bytes::Bytes::copy_from_slice(payload))
-        .map_err(|e| match e {})
-        .boxed();
+    let body = toxi_core::types::Body::from(bytes::Bytes::copy_from_slice(payload));
     http::Request::builder()
         .method(Method::POST)
         .uri("/echo")
