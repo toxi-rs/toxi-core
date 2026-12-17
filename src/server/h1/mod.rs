@@ -29,6 +29,17 @@ use crate::types::{Body, ToxiRequest, ToxiResponse};
 /// Read and write buffers start here and grow if a connection needs it.
 const BUFFER: usize = 8 * 1024;
 
+/// Shrink a connection's buffers back to [`BUFFER`] once either grows past
+/// this between requests.
+///
+/// The buffers live for the length of the connection, which is what makes
+/// the common case cheap. The cost is that one large request leaves a large
+/// allocation attached to an otherwise idle connection, and a client holding
+/// many connections that each sent one big request can pin a lot of memory
+/// doing nothing. Keep-alive connections are the ones that matter, so the
+/// check happens between requests, where no data is in flight.
+const BUFFER_HIGH_WATER: usize = 64 * 1024;
+
 /// The head of a request may not exceed this.
 const MAX_HEAD: usize = 64 * 1024;
 
@@ -183,6 +194,16 @@ where
 
         if !keep_alive {
             return Ok(Outcome::Done);
+        }
+
+        // Between requests: nothing is in flight, so an oversized buffer is
+        // just memory held against the next request, which is very unlikely
+        // to need it.
+        if read.capacity() > BUFFER_HIGH_WATER && read.is_empty() {
+            read = BytesMut::with_capacity(BUFFER);
+        }
+        if write.capacity() > BUFFER_HIGH_WATER {
+            write = BytesMut::with_capacity(BUFFER);
         }
     }
 }

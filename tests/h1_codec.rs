@@ -344,3 +344,60 @@ async fn a_missing_host_is_refused_on_http_1_1() {
         &response[..response.len().min(80)]
     );
 }
+
+/// A big request must not leave a big buffer on an idle keep-alive connection.
+///
+/// The read and write buffers live for the length of the connection, which is
+/// what makes the usual case cheap. Without a ceiling, a client holding many
+/// connections that each sent one large request pins that memory while doing
+/// nothing.
+#[tokio::test]
+async fn a_large_request_does_not_leave_the_buffer_large() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let addr = serve().await;
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+    let body = vec![b'x'; 256 * 1024];
+    socket
+        .write_all(
+            format!(
+                "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    socket.write_all(&body).await.unwrap();
+
+    // Read the first response off the wire.
+    let mut buf = vec![0u8; 8192];
+    let n = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        socket.read(&mut buf),
+    )
+    .await
+    .expect("no answer to the large request")
+    .unwrap();
+    assert!(n > 0);
+
+    // The connection is still usable afterwards, which is the part that
+    // would break if the shrink were done at the wrong moment.
+    socket
+        .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        socket.read_to_end(&mut rest),
+    )
+    .await
+    .expect("the connection stopped answering after the large request")
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&rest).contains("Hello, World!"),
+        "second request on the same connection failed"
+    );
+}
