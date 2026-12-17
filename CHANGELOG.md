@@ -6,6 +6,21 @@ which remains the full documentation hub.
 
 ## 3.2.0 - 2026-12-17
 
+> **This release breaks source compatibility with 3.1.** It is a minor version
+> by project convention, not by semver, so `cargo update` will pick it up.
+> Three things to change:
+>
+> 1. A response body built with `Full::new(bytes).map_err(..).boxed()` no
+>    longer type-checks. Use `Body::from(bytes)`.
+> 2. `PathParams` holds a `Params` rather than a `serde_json::Value`. Reading
+>    with `p.0.get("name").and_then(|v| v.as_str())` still compiles and now
+>    returns the value for numeric segments too, which it did not before.
+> 3. `http3` is no longer a default feature. If you call `Server::listen_h3`,
+>    add `features = ["http3"]`.
+>
+> Matching on `toxi_core::Error` exhaustively will also need a new arm for
+> `PayloadTooLarge`.
+
 - Replaced the regex router with a prefix tree. Dispatch no longer scales with the size of the route table: 500 routes went from 9.27us to 1.92us per request, a 404 among 100 from 4.23us to 0.51us. `regex` is no longer a dependency.
 - Path parameters are strings. They were stored as a `serde_json::Value`, so a segment that parsed as a number became one and `/docs/3.2` read back as `None` through `as_str()`. `PathParams` now holds a `Params`; `Path<T>` deserializes through a hand-written deserializer, so `Path<u32>` still parses and `Path<String>` stops breaking on a numeric segment.
 - A literal route segment now wins over a parameter whatever the registration order. `/users/me` registered after `/users/:id` was unreachable.
