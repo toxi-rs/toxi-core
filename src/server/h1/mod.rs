@@ -29,28 +29,14 @@ use crate::types::{Body, ToxiRequest, ToxiResponse};
 /// Read and write buffers start here and grow if a connection needs it.
 const BUFFER: usize = 8 * 1024;
 
-/// Shrink a connection's buffers back to [`BUFFER`] once either grows past
-/// this between requests.
-///
-/// The buffers live for the length of the connection, which is what makes
-/// the common case cheap. The cost is that one large request leaves a large
-/// allocation attached to an otherwise idle connection, and a client holding
-/// many connections that each sent one big request can pin a lot of memory
-/// doing nothing. Keep-alive connections are the ones that matter, so the
-/// check happens between requests, where no data is in flight.
+/// Buffers above this are returned to `BUFFER` between requests, so one big
+/// request does not leave its allocation on an idle connection.
 const BUFFER_HIGH_WATER: usize = 64 * 1024;
 
 /// The head of a request may not exceed this.
 const MAX_HEAD: usize = 64 * 1024;
 
-/// How long a connection may take to deliver a complete request head.
-///
-/// Without this a peer can open a connection, send one byte and stop, and the
-/// read below waits for the rest for as long as the process lives. Thousands
-/// of those cost thousands of sockets and tasks for no traffic, which is
-/// slowloris. hyper applies the same 75 seconds on its own path; this is the
-/// codec's equivalent, and it covers the idle wait between keep-alive
-/// requests too.
+/// Time allowed to deliver a request head. Slowloris otherwise.
 const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
 
 /// What the connection loop decided to do with a connection.
@@ -196,9 +182,6 @@ where
             return Ok(Outcome::Done);
         }
 
-        // Between requests: nothing is in flight, so an oversized buffer is
-        // just memory held against the next request, which is very unlikely
-        // to need it.
         if read.capacity() > BUFFER_HIGH_WATER && read.is_empty() {
             read = BytesMut::with_capacity(BUFFER);
         }

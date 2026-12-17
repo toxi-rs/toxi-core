@@ -115,13 +115,9 @@ where
     loop {
         tokio::select! {
             result = listener.accept() => {
-                // An accept error is not a reason to stop accepting. The ones
-                // that matter here are EMFILE and ENFILE: the process is out
-                // of descriptors, which is exactly what happens under the load
-                // this server is meant to take. Returning would drop this
-                // worker's runtime and every connection on it, and since the
-                // descriptor limit is process-wide the other workers would
-                // follow one after another.
+                // Returning here would drop the worker and everything on
+                // it. EMFILE is the one that matters, and it arrives when
+                // the server is busiest.
                 let (stream, _) = match result {
                     Ok(accepted) => accepted,
                     Err(e) => {
@@ -130,9 +126,7 @@ where
                             Some(libc_emfile) if libc_emfile == 24 || libc_emfile == 23
                         );
                         if out_of_descriptors {
-                            // Backing off lets in-flight connections close and
-                            // hand their descriptors back. Spinning here would
-                            // burn the core and never recover.
+                            // Let in-flight connections hand theirs back.
                             log::error!("accept: out of file descriptors, pausing 100ms ({e})");
                             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         } else {
@@ -203,16 +197,11 @@ where
     serve_with_hyper(io, serving).await;
 }
 
-// HTTP/2 window sizes. hyper's defaults are 1 MiB each, so a connection
-// reserves about 2 MiB before carrying a request. A single stream can still
-// fill a fast link at 256 KiB, and adaptive_window raises it where it pays.
+// hyper defaults to 1 MiB each, so ~2 MiB a connection before any request.
 const H2_STREAM_WINDOW: u32 = 256 * 1024;
 const H2_CONNECTION_WINDOW: u32 = 1024 * 1024;
 
-/// Apply the window and timer settings to an HTTP/2 builder.
-///
-/// Without a timer hyper cannot run its keepalive, so a connection that stops
-/// responding is never reaped.
+/// Windows and timer for an h2 builder. No timer means no keepalive.
 fn tune_h2(builder: &mut http2::Builder<TokioExecutor>) -> &mut http2::Builder<TokioExecutor> {
     builder
         .initial_stream_window_size(H2_STREAM_WINDOW)

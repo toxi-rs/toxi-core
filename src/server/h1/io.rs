@@ -98,10 +98,7 @@ where
         buf.advance_past(line_end + 2);
 
         if size == 0 {
-            // Trailers, then a final CRLF. Both the total and the rescan are
-            // bounded: a peer that opens trailers and never closes them would
-            // otherwise grow the buffer without limit, and searching from the
-            // start after every read makes that quadratic as well as unbounded.
+            // Trailers, then a final CRLF.
             let mut trailer_bytes = 0usize;
             loop {
                 let mut searched = 0usize;
@@ -131,8 +128,7 @@ where
             return Ok(body.freeze());
         }
 
-        // checked_add: a chunk sized ffffffffffffffff would wrap the limit
-        // test and then wrap again on `size + 2` below.
+        // ffffffffffffffff wraps both the limit test and `size + 2`.
         let Some(total) = body.len().checked_add(size) else {
             return Err(BodyError::TooLarge);
         };
