@@ -196,6 +196,10 @@ where
         let shutdown = accept::shutdown_channel();
         let serving = Serving {
             service: self.service,
+            resolved_cors: self
+                .cors_config
+                .as_ref()
+                .map(|c| std::sync::Arc::new(adapter::ResolvedCors::resolve(c))),
             cors: self.cors_config,
             http_version: self.http_version,
             max_body_size: self.max_body_size,

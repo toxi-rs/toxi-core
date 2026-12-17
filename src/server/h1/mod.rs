@@ -47,6 +47,7 @@ pub(crate) async fn serve<S>(
     socket: &mut TcpStream,
     service: &mut S,
     max_body: usize,
+    cors: Option<&std::sync::Arc<crate::server::adapter::ResolvedCors>>,
 ) -> Result<Outcome, std::io::Error>
 where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error>,
@@ -127,20 +128,32 @@ where
                 .insert(crate::extract::BodyLimit(max_body));
         }
 
-        let (status, headers, bytes) = match service.call(request).await {
+        // Kept for the log line and the CORS headers, both of which are
+        // written after the request has been consumed.
+        let method = request.method().clone();
+        let uri = request.uri().clone();
+
+        let (status, mut headers, bytes) = match service.call(request).await {
             Ok(response) => {
                 let (parts, body) = response.0.into_parts();
                 let bytes = collect(body).await;
                 (parts.status, parts.headers, bytes)
             }
             Err(error) => {
+                crate::server::adapter::log_failure(&method, &uri, &error);
                 if error.is_server_error() {
                     keep_alive = false;
                 }
-                let (status, headers, bytes) = render_error(&error);
-                (status, headers, bytes)
+                render_error(&error)
             }
         };
+
+        // The hyper path adds these in BodyAdapter, which this path never
+        // reaches. Without it `Server::with_cors` did nothing at all on an
+        // ordinary HTTP/1.1 request, which is every request by default.
+        if let Some(cors) = cors {
+            cors.apply(&mut headers);
+        }
 
         io::write_response(
             socket,

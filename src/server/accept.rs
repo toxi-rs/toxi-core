@@ -24,6 +24,10 @@ use crate::types::{ToxiRequest, ToxiResponse};
 pub(crate) struct Serving<S> {
     pub service: S,
     pub cors: Option<crate::router::CorsConfig>,
+    /// The same CORS settings, resolved once per server rather than per
+    /// response. The h1 path uses this; hyper's path resolves inside
+    /// BodyAdapter.
+    pub resolved_cors: Option<std::sync::Arc<super::adapter::ResolvedCors>>,
     pub http_version: HttpVersion,
     pub max_body_size: usize,
 }
@@ -33,6 +37,7 @@ impl<S: Clone> Clone for Serving<S> {
         Self {
             service: self.service.clone(),
             cors: self.cors.clone(),
+            resolved_cors: self.resolved_cors.clone(),
             http_version: self.http_version,
             max_body_size: self.max_body_size,
         }
@@ -110,7 +115,32 @@ where
     loop {
         tokio::select! {
             result = listener.accept() => {
-                let (stream, _) = result?;
+                // An accept error is not a reason to stop accepting. The ones
+                // that matter here are EMFILE and ENFILE: the process is out
+                // of descriptors, which is exactly what happens under the load
+                // this server is meant to take. Returning would drop this
+                // worker's runtime and every connection on it, and since the
+                // descriptor limit is process-wide the other workers would
+                // follow one after another.
+                let (stream, _) = match result {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        let out_of_descriptors = matches!(
+                            e.raw_os_error(),
+                            Some(libc_emfile) if libc_emfile == 24 || libc_emfile == 23
+                        );
+                        if out_of_descriptors {
+                            // Backing off lets in-flight connections close and
+                            // hand their descriptors back. Spinning here would
+                            // burn the core and never recover.
+                            log::error!("accept: out of file descriptors, pausing 100ms ({e})");
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        } else {
+                            log::debug!("accept failed: {e}");
+                        }
+                        continue;
+                    }
+                };
                 let serving = serving.clone();
                 tokio::task::spawn(serve_connection(stream, serving));
             }
@@ -144,7 +174,14 @@ where
         HttpVersion::Http1 | HttpVersion::Auto => {
             let mut stream = stream;
             let mut service = serving.service.clone();
-            match super::h1::serve(&mut stream, &mut service, serving.max_body_size).await {
+            match super::h1::serve(
+                &mut stream,
+                &mut service,
+                serving.max_body_size,
+                serving.resolved_cors.as_ref(),
+            )
+            .await
+            {
                 Ok(super::h1::Outcome::Done) => return,
                 // Not ours: hand hyper the bytes we already read along with
                 // the socket, or it starts reading midway through a request.

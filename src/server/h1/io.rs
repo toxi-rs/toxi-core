@@ -8,6 +8,10 @@ use super::parse::Framing;
 
 /// A chunk header longer than this is not a chunk header.
 const MAX_CHUNK_LINE: usize = 32;
+/// Every trailer after the final chunk, together. Trailers are rare and
+/// small; without a bound the loop below reads until the peer sends a CRLF,
+/// which it never has to.
+const MAX_TRAILERS: usize = 8 * 1024;
 
 /// Why a body could not be read.
 #[derive(Debug)]
@@ -94,17 +98,31 @@ where
         buf.advance_past(line_end + 2);
 
         if size == 0 {
-            // Trailers, then a final CRLF.
+            // Trailers, then a final CRLF. Both the total and the rescan are
+            // bounded: a peer that opens trailers and never closes them would
+            // otherwise grow the buffer without limit, and searching from the
+            // start after every read makes that quadratic as well as unbounded.
+            let mut trailer_bytes = 0usize;
             loop {
+                let mut searched = 0usize;
                 let end = loop {
-                    if let Some(i) = find_crlf(buf) {
+                    if let Some(i) = find_crlf_from(buf, searched) {
                         break i;
+                    }
+                    // Everything but a trailing CR has been looked at.
+                    searched = buf.len().saturating_sub(1);
+                    if buf.len() > MAX_TRAILERS {
+                        return Err(BodyError::Malformed);
                     }
                     let before = buf.len();
                     if socket.read_buf(buf).await? == 0 && buf.len() == before {
                         return Err(BodyError::Incomplete);
                     }
                 };
+                trailer_bytes = trailer_bytes.saturating_add(end + 2);
+                if trailer_bytes > MAX_TRAILERS {
+                    return Err(BodyError::Malformed);
+                }
                 buf.advance_past(end + 2);
                 if end == 0 {
                     break;
@@ -113,11 +131,19 @@ where
             return Ok(body.freeze());
         }
 
-        if limit > 0 && body.len() + size > limit {
+        // checked_add: a chunk sized ffffffffffffffff would wrap the limit
+        // test and then wrap again on `size + 2` below.
+        let Some(total) = body.len().checked_add(size) else {
+            return Err(BodyError::TooLarge);
+        };
+        if limit > 0 && total > limit {
             return Err(BodyError::TooLarge);
         }
+        let Some(need) = size.checked_add(2) else {
+            return Err(BodyError::Malformed);
+        };
 
-        while buf.len() < size + 2 {
+        while buf.len() < need {
             let before = buf.len();
             if socket.read_buf(buf).await? == 0 && buf.len() == before {
                 return Err(BodyError::Incomplete);
@@ -132,7 +158,19 @@ where
 }
 
 fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
+    find_crlf_from(buf, 0)
+}
+
+/// `find_crlf`, resuming at `from`, so a loop that reads more bytes does not
+/// rescan what it has already looked at.
+fn find_crlf_from(buf: &[u8], from: usize) -> Option<usize> {
+    if from >= buf.len() {
+        return None;
+    }
+    buf[from..]
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .map(|i| i + from)
 }
 
 /// `BytesMut::advance` without pulling in the Buf trait at every call site.

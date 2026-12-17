@@ -42,18 +42,26 @@ impl TlsConfig {
     /// so clients (and proxies) can negotiate HTTP/2 via TLS ALPN.
     pub fn load_config_with_alpn(&self, enable_alpn: bool) -> Result<ServerConfig> {
         // rustls 0.23 selects no crypto provider by default; without an
-        // explicit install every TLS handshake panics at runtime. ring is
-        // installed once here so all TLS users are covered. The call is
-        // idempotent and a repeated install from another crate is ignored.
+        // explicit install every TLS handshake panics at runtime. One is
+        // installed here so every TLS user is covered. The call is idempotent
+        // and a repeated install from another crate is ignored.
+        //
+        // ring is the default because aws-lc-rs wants a C compiler and cmake,
+        // which is what moving to rustls got rid of, and it breaks the static
+        // musl build the CLI ships. aws-lc-rs is quicker at AES-GCM, so the
+        // `tls-aws-lc` feature picks it for anyone serving enough TLS to care
+        // and able to carry the toolchain.
+        #[cfg(feature = "tls-aws-lc")]
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+
         // rustls deprecated this in 0.23.48, pointing at aws-lc-rs for
-        // post-quantum key exchange. We stay on ring on purpose: aws-lc-rs
-        // wants a C compiler and cmake, which is what moving to rustls got rid
-        // of, and it breaks the static musl build the CLI ships. There is no
-        // non-deprecated way to build a ring provider - the backing type is
-        // private - so the choice is this line or a C toolchain. Revisit when
-        // post-quantum key exchange is something we actually need.
+        // post-quantum key exchange. There is no non-deprecated way to build a
+        // ring provider, the backing type is private, so the choice is this
+        // line or a C toolchain.
+        #[cfg(not(feature = "tls-aws-lc"))]
         #[allow(deprecated)]
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+
         let _ = rustls::crypto::CryptoProvider::install_default((*provider).clone());
 
         let certs = load_certs(&self.cert_path)?;

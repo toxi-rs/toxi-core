@@ -27,7 +27,7 @@ pub struct BodyAdapter<S> {
 /// costs several allocations per request for values that never change
 /// while the server runs.
 #[derive(Clone, Default)]
-struct ResolvedCors {
+pub(crate) struct ResolvedCors {
     allow_origin: Option<HeaderValue>,
     allow_methods: Option<HeaderValue>,
     allow_headers: Option<HeaderValue>,
@@ -36,7 +36,7 @@ struct ResolvedCors {
 }
 
 impl ResolvedCors {
-    fn resolve(config: &CorsConfig) -> Self {
+    pub(crate) fn resolve(config: &CorsConfig) -> Self {
         Self {
             allow_origin: config
                 .allowed_origins
@@ -88,7 +88,7 @@ impl<S> BodyAdapter<S> {
 impl ResolvedCors {
     /// Insert the resolved headers. Clones are reference-counted header
     /// values, so per-response cost stays constant and small.
-    fn apply(&self, headers: &mut http::HeaderMap) {
+    pub(crate) fn apply(&self, headers: &mut http::HeaderMap) {
         if let Some(origin) = &self.allow_origin {
             headers.insert(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
         }
@@ -218,7 +218,7 @@ fn in_development() -> bool {
 ///
 /// Without this a 500 reached the client and left nothing behind, so the only
 /// way to find out what broke was to reproduce it.
-fn log_failure(method: &http::Method, uri: &http::Uri, error: &Error) {
+pub(crate) fn log_failure(method: &http::Method, uri: &http::Uri, error: &Error) {
     if !error.is_server_error() {
         // The client got it wrong, and it already knows.
         log::debug!("{method} {} -> {} {error}", uri.path(), error.status_code().as_u16());

@@ -223,3 +223,94 @@ async fn an_h2_preface_is_handed_off_not_refused() {
     // Frame header: 3-byte length, then the type. 4 is SETTINGS.
     assert_eq!(reply[3], 4, "expected a SETTINGS frame, got type {}", reply[3]);
 }
+
+/// Trailers that never end must not grow the buffer without limit.
+///
+/// A client can send `0\r\n` to open the trailer section and then stream bytes
+/// with no CRLF in them. Before this was bounded the read loop kept going, and
+/// because the CRLF search restarted at the beginning after every read it was
+/// quadratic as well: one connection, one request, every limit bypassed.
+#[tokio::test]
+async fn endless_trailers_are_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let addr = serve().await;
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+    socket
+        .write_all(
+            b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+        )
+        .await
+        .unwrap();
+
+    // Trailer bytes with no CRLF among them, well past the cap.
+    let junk = vec![b'a'; 4096];
+    let mut sent = 0usize;
+    for _ in 0..16 {
+        if socket.write_all(&junk).await.is_err() {
+            break;
+        }
+        sent += junk.len();
+    }
+
+    let mut reply = Vec::new();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        socket.read_to_end(&mut reply),
+    )
+    .await;
+
+    assert!(
+        read.is_ok(),
+        "the server was still reading trailers after {sent} bytes"
+    );
+    let text = String::from_utf8_lossy(&reply);
+    assert!(
+        text.is_empty() || text.starts_with("HTTP/1.1 4"),
+        "expected the request refused, got: {}",
+        &text[..text.len().min(80)]
+    );
+}
+
+/// `with_cors` has to work on the path that actually serves requests.
+///
+/// CORS headers were added inside BodyAdapter, which only the hyper path
+/// reaches. With the codec on, which is the default, an ordinary HTTP/1.1
+/// request went straight from the codec to the router and came back with no
+/// CORS headers at all, so the setting looked applied and did nothing.
+#[tokio::test]
+async fn cors_headers_reach_an_http_1_1_response() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let mut router = Router::new();
+    router.get("/", hello);
+
+    let cors = toxi_core::router::CorsConfig {
+        allowed_origins: vec!["https://example.com".to_string()],
+        ..Default::default()
+    };
+
+    tokio::spawn(async move {
+        let _ = Server::new(router)
+            .workers(1)
+            .with_cors(cors)
+            .listen(addr)
+            .await;
+    });
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let response = raw(addr, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+    assert!(
+        response.to_lowercase().contains("access-control-allow-origin"),
+        "no CORS header on an HTTP/1.1 response: {}",
+        &response[..response.len().min(200)]
+    );
+}
