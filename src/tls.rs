@@ -45,6 +45,14 @@ impl TlsConfig {
         // explicit install every TLS handshake panics at runtime. ring is
         // installed once here so all TLS users are covered. The call is
         // idempotent and a repeated install from another crate is ignored.
+        // rustls deprecated this in 0.23.48, pointing at aws-lc-rs for
+        // post-quantum key exchange. We stay on ring on purpose: aws-lc-rs
+        // wants a C compiler and cmake, which is what moving to rustls got rid
+        // of, and it breaks the static musl build the CLI ships. There is no
+        // non-deprecated way to build a ring provider - the backing type is
+        // private - so the choice is this line or a C toolchain. Revisit when
+        // post-quantum key exchange is something we actually need.
+        #[allow(deprecated)]
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let _ = rustls::crypto::CryptoProvider::install_default((*provider).clone());
 
