@@ -203,15 +203,9 @@ where
     serve_with_hyper(io, serving).await;
 }
 
-// HTTP/2 window sizes.
-//
-// hyper defaults to a 1 MiB connection window and a 1 MiB stream window, so
-// every h2 connection reserves about 2 MiB before it carries a request. That
-// is what put 540 MiB behind 256 connections where the HTTP/1.1 path, reusing
-// two buffers per connection, held 308 MiB across 4096. 256 KiB per stream
-// and 1 MiB per connection keeps a single stream able to fill a fast link
-// while a connection costs a fraction of what it did; adaptive_window lets
-// hyper raise them for the connections that actually need it.
+// HTTP/2 window sizes. hyper's defaults are 1 MiB each, so a connection
+// reserves about 2 MiB before carrying a request. A single stream can still
+// fill a fast link at 256 KiB, and adaptive_window raises it where it pays.
 const H2_STREAM_WINDOW: u32 = 256 * 1024;
 const H2_CONNECTION_WINDOW: u32 = 1024 * 1024;
 

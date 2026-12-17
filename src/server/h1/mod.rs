@@ -164,9 +164,8 @@ where
             }
         };
 
-        // The hyper path adds these in BodyAdapter, which this path never
-        // reaches. Without it `Server::with_cors` did nothing at all on an
-        // ordinary HTTP/1.1 request, which is every request by default.
+        // BodyAdapter adds these on hyper's path, which this one never
+        // reaches, so `Server::with_cors` has to be honoured here too.
         if let Some(cors) = cors {
             cors.apply(&mut headers);
         }
