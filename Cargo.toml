@@ -44,12 +44,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 env_logger = "0.11"
 divan = { package = "codspeed-divan-compat", version = "5" }
 serde_urlencoded = "0.7.1"
-toxi-db = { version = "3" }
-toxi-auth = { version = "3" }
-toxi-cache = { version = "3" }
-toxi-template = { version = "3" }
-toxi-queue = { version = "3" }
-toxi-realtime = { version = "3" }
 
 [[bench]]
 name = "router"
@@ -70,36 +64,6 @@ harness = false
 [[bench]]
 name = "throughput"
 harness = false
-
-[[bench]]
-name = "db"
-harness = false
-
-[[bench]]
-name = "auth"
-harness = false
-
-[[bench]]
-name = "cache"
-harness = false
-
-[[bench]]
-name = "template"
-harness = false
-
-[[bench]]
-name = "queue"
-harness = false
-
-[[bench]]
-name = "realtime"
-harness = false
-
-
-
-
-
-
 
 [dependencies.h3]
 version = "0.0.8"
