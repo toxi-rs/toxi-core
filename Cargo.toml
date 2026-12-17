@@ -120,16 +120,3 @@ default = ["h1"]
 
 h1 = ["dep:httparse"]
 http3 = ["h3", "quinn", "h3-quinn"]
-
-# Local development builds against the tree, not the registry. A patch
-# section only applies when this crate is the root being built, so it does
-# not follow the crate into anyone else's build - unlike a path on the
-# dependency itself, which makes the crate unusable as a git dependency.
-
-# Only the siblings that do not depend back on this crate. The others are
-# dev-dependencies for benches, and patching them pulls a second toxi-core in
-# from the registry alongside this one.
-[patch.crates-io]
-toxi-config = { path = "../toxi-config" }
-toxi-db = { path = "../toxi-db" }
-toxi-macros = { path = "../toxi-macros" }
