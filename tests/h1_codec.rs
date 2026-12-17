@@ -401,3 +401,39 @@ async fn a_large_request_does_not_leave_the_buffer_large() {
         "second request on the same connection failed"
     );
 }
+
+#[tokio::test]
+async fn the_connection_cap_is_enforced() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let mut router = Router::new();
+    router.get("/", hello);
+
+    tokio::spawn(async move {
+        let _ = Server::new(router)
+            .workers(1)
+            .max_connections(2)
+            .listen(addr)
+            .await;
+    });
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Hold two open without sending anything, then a third must not be served.
+    let _a = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _b = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let third = raw(addr, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+    assert!(
+        third.is_empty(),
+        "a connection past the cap was served: {}",
+        &third[..third.len().min(60)]
+    );
+}

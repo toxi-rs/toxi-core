@@ -30,6 +30,7 @@ pub(crate) struct Serving<S> {
     pub resolved_cors: Option<std::sync::Arc<super::adapter::ResolvedCors>>,
     pub http_version: HttpVersion,
     pub max_body_size: usize,
+    pub permits: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
 impl<S: Clone> Clone for Serving<S> {
@@ -40,6 +41,7 @@ impl<S: Clone> Clone for Serving<S> {
             resolved_cors: self.resolved_cors.clone(),
             http_version: self.http_version,
             max_body_size: self.max_body_size,
+            permits: self.permits.clone(),
         }
     }
 }
@@ -136,7 +138,21 @@ where
                     }
                 };
                 let serving = serving.clone();
-                tokio::task::spawn(serve_connection(stream, serving));
+                // Held for the connection's life; dropped with the task.
+                let permit = match &serving.permits {
+                    Some(permits) => match permits.clone().try_acquire_owned() {
+                        Ok(permit) => Some(permit),
+                        Err(_) => {
+                            log::debug!("at the connection limit, dropping a connection");
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                tokio::task::spawn(async move {
+                    serve_connection(stream, serving).await;
+                    drop(permit);
+                });
             }
             _ = shutdown.changed() => {
                 if announce {

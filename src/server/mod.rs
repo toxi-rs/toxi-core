@@ -73,6 +73,7 @@ pub struct Server<S> {
     http_version: HttpVersion,
     max_body_size: usize,
     workers: Option<usize>,
+    max_connections: Option<usize>,
 }
 
 impl<S> Server<S>
@@ -91,6 +92,7 @@ where
             addr: None,
             cors_config: None,
             http_version: HttpVersion::default(),
+            max_connections: None,
             max_body_size: 10 * 1024 * 1024, // 10 MB
             workers: None,
         }
@@ -143,6 +145,12 @@ where
     /// the surrounding runtime.
     pub fn workers(mut self, count: usize) -> Self {
         self.workers = Some(count.max(1));
+        self
+    }
+
+    /// Cap concurrent connections per worker. Unset means no cap.
+    pub fn max_connections(mut self, per_worker: usize) -> Self {
+        self.max_connections = Some(per_worker.max(1));
         self
     }
 
@@ -203,6 +211,9 @@ where
             cors: self.cors_config,
             http_version: self.http_version,
             max_body_size: self.max_body_size,
+            permits: self
+                .max_connections
+                .map(|n| std::sync::Arc::new(tokio::sync::Semaphore::new(n))),
         };
 
         if count > 1 {
