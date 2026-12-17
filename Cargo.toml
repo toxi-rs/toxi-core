@@ -1,9 +1,9 @@
 [package]
 name = "toxi-core"
-version = "3.2.1"
+version = "3.2.2"
 edition = "2021"
 authors = ["Meshack Bahati Ouma <bahatikylemeshack@gmail.com>"]
-description = "High-performance HTTP kernel and routing engine for the Toxi framework."
+description = "HTTP server, prefix-tree router and typed extractors for the Toxi web framework."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/toxi-rs/toxi-core"
 homepage = "https://rust-toxi.dev"
