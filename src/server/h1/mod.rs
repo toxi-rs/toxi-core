@@ -57,6 +57,15 @@ where
     loop {
         // Fill until we have a whole head, or the peer stops talking.
         let parsed = loop {
+            // Look for the HTTP/2 preface before parsing, not after. httparse
+            // reads "PRI * HTTP/2.0" as a request with a version it refuses,
+            // so parsing first means answering a 400 to what is really a
+            // protocol handshake, and the client sees that where it expects
+            // a SETTINGS frame.
+            if io::looks_like_h2(&read) && read.len() >= 4 {
+                return Ok(Outcome::NotOurProtocol(read));
+            }
+
             match parse::parse(&read, MAX_HEAD) {
                 Ok(Some(parsed)) => break parsed,
                 Ok(None) => {}
@@ -64,10 +73,6 @@ where
                     let _ = refuse(socket, &mut write, &refused).await;
                     return Ok(Outcome::Done);
                 }
-            }
-
-            if io::looks_like_h2(&read) && read.len() >= 4 {
-                return Ok(Outcome::NotOurProtocol(read));
             }
 
             let before = read.len();

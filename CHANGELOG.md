@@ -4,6 +4,16 @@ Per-crate history extracted from the monolith changelog
 ([meshackbahati/toxi](https://github.com/meshackbahati/toxi/blob/main/CHANGELOG.md)),
 which remains the full documentation hub.
 
+## 3.2.1 - 2026-12-17
+
+### Fixed
+
+- A client opening with the HTTP/2 preface was answered with an HTTP/1.1 error
+  instead of being handed to hyper, so a server set to `HttpVersion::Auto`
+  reported itself as not speaking HTTP/2. The codec framed the connection
+  before looking for the preface, and httparse reads `PRI * HTTP/2.0` as a
+  request whose version it refuses. The preface is checked first now.
+
 ## 3.2.0 - 2026-12-17
 
 > **This release breaks source compatibility with 3.1.** It is a minor version

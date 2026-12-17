@@ -163,3 +163,63 @@ async fn http_10_closes_unless_it_asks_not_to() {
     let got = raw(addr, b"GET / HTTP/1.0\r\nHost: x\r\n\r\n").await;
     assert!(got.contains("connection: close"), "{got}");
 }
+
+/// A client that opens with the HTTP/2 preface has to reach hyper.
+///
+/// The codec reads the first bytes of every connection to frame an HTTP/1.1
+/// request. httparse treats "PRI * HTTP/2.0" as a request whose version it
+/// refuses, so checking the preface after parsing meant answering 400 to a
+/// handshake, and h2 clients reported the server as not speaking HTTP/2.
+#[tokio::test]
+async fn an_h2_preface_is_handed_off_not_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // HttpVersion::Auto is the setting that says "serve both"; the default
+    // Http1 is entitled to refuse h2, and does.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let mut router = Router::new();
+    router.get("/", hello);
+    tokio::spawn(async move {
+        let _ = Server::new(router)
+            .workers(1)
+            .with_http_version(toxi_core::HttpVersion::Auto)
+            .listen(addr)
+            .await;
+    });
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+    socket
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .unwrap();
+    // An empty SETTINGS frame, which is what a real client sends next.
+    socket.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+
+    let mut reply = [0u8; 9];
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        socket.read_exact(&mut reply),
+    )
+    .await;
+
+    let read = read.expect("the server answered nothing within 5s");
+    read.expect("the server closed on the preface instead of answering");
+
+    assert_ne!(
+        &reply[..4],
+        b"HTTP",
+        "answered HTTP/1.1 text to an HTTP/2 preface: {}",
+        String::from_utf8_lossy(&reply)
+    );
+    // Frame header: 3-byte length, then the type. 4 is SETTINGS.
+    assert_eq!(reply[3], 4, "expected a SETTINGS frame, got type {}", reply[3]);
+}
