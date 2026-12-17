@@ -47,6 +47,8 @@ pub(crate) enum Refused {
     UnsupportedEncoding,
     /// The head is larger than we are willing to buffer.
     HeadTooLarge,
+    /// No Host on HTTP/1.1, or more than one. RFC 9112 3.2.
+    BadHost,
 }
 
 impl Refused {
@@ -58,6 +60,7 @@ impl Refused {
             Refused::BadLength => "invalid Content-Length",
             Refused::UnsupportedEncoding => "unsupported Transfer-Encoding",
             Refused::HeadTooLarge => "request head too large",
+            Refused::BadHost => "missing or repeated Host header",
         }
     }
 }
@@ -108,6 +111,14 @@ pub(crate) fn parse(buf: &[u8], max_head: usize) -> Result<Option<Parsed>, Refus
         let name = HeaderName::from_bytes(h.name.as_bytes()).map_err(|_| Refused::Malformed)?;
         let value = HeaderValue::from_bytes(h.value).map_err(|_| Refused::Malformed)?;
         map.append(name, value);
+    }
+
+    // RFC 9112 3.2: exactly one Host on HTTP/1.1. Two is a smuggling and
+    // cache-poisoning primitive, because a proxy in front may route on the
+    // one we did not use.
+    let hosts = map.get_all(http::header::HOST).iter().count();
+    if hosts > 1 || (hosts == 0 && version == Version::HTTP_11) {
+        return Err(Refused::BadHost);
     }
 
     let framing = framing_of(&map, &method)?;

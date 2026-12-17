@@ -32,6 +32,16 @@ const BUFFER: usize = 8 * 1024;
 /// The head of a request may not exceed this.
 const MAX_HEAD: usize = 64 * 1024;
 
+/// How long a connection may take to deliver a complete request head.
+///
+/// Without this a peer can open a connection, send one byte and stop, and the
+/// read below waits for the rest for as long as the process lives. Thousands
+/// of those cost thousands of sockets and tasks for no traffic, which is
+/// slowloris. hyper applies the same 75 seconds on its own path; this is the
+/// codec's equivalent, and it covers the idle wait between keep-alive
+/// requests too.
+const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
+
 /// What the connection loop decided to do with a connection.
 pub(crate) use rewind::Rewind;
 
@@ -77,10 +87,16 @@ where
             }
 
             let before = read.len();
-            match tokio::io::AsyncReadExt::read_buf(socket, &mut read).await {
-                Ok(0) if read.len() == before => return Ok(Outcome::Done),
-                Ok(_) => {}
-                Err(e) => return Err(e),
+            let read_more =
+                tokio::time::timeout(HEAD_TIMEOUT, tokio::io::AsyncReadExt::read_buf(socket, &mut read));
+            match read_more.await {
+                // Nothing further is coming within the window. Drop it
+                // quietly: a peer that is this slow is either broken or not
+                // trying to make a request.
+                Err(_elapsed) => return Ok(Outcome::Done),
+                Ok(Ok(0)) if read.len() == before => return Ok(Outcome::Done),
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => return Err(e),
             }
         };
 

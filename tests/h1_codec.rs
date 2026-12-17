@@ -314,3 +314,33 @@ async fn cors_headers_reach_an_http_1_1_response() {
         &response[..response.len().min(200)]
     );
 }
+
+/// RFC 9112 3.2: one Host on HTTP/1.1, no more and no fewer.
+///
+/// Two of them is a smuggling and cache-poisoning primitive, because a proxy
+/// in front may route on whichever one we did not read.
+#[tokio::test]
+async fn two_host_headers_are_refused() {
+    let addr = serve().await;
+    let response = raw(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: good.example\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "two Host headers were accepted: {}",
+        &response[..response.len().min(80)]
+    );
+}
+
+#[tokio::test]
+async fn a_missing_host_is_refused_on_http_1_1() {
+    let addr = serve().await;
+    let response = raw(addr, b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n").await;
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "HTTP/1.1 without Host was accepted: {}",
+        &response[..response.len().min(80)]
+    );
+}
