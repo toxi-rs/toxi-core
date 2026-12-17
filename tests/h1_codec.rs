@@ -544,3 +544,90 @@ async fn nothing_in_the_trailers_is_trusted() {
     // them is still read as a request.
     assert_eq!(response.matches("200 OK").count(), 2, "{response}");
 }
+
+async fn serve_with(configure: impl FnOnce(Server<Router>) -> Server<Router>) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let mut router = Router::new();
+    router.post("/echo", echo);
+    let server = configure(Server::new(router).workers(1));
+    tokio::spawn(async move {
+        let _ = server.listen(addr).await;
+    });
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    addr
+}
+
+/// True if the server closes the connection within `within`.
+async fn closed_within(socket: &mut tokio::net::TcpStream, within: std::time::Duration) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut sink = [0u8; 256];
+    matches!(
+        tokio::time::timeout(within, socket.read(&mut sink)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    )
+}
+
+#[tokio::test]
+async fn a_stalled_counted_body_is_dropped() {
+    use tokio::io::AsyncWriteExt;
+    let addr = serve_with(|s| s.with_body_idle_timeout(std::time::Duration::from_millis(300))).await;
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    socket
+        .write_all(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nab")
+        .await
+        .unwrap();
+    assert!(closed_within(&mut socket, std::time::Duration::from_secs(3)).await);
+}
+
+#[tokio::test]
+async fn a_stalled_chunked_body_is_dropped() {
+    use tokio::io::AsyncWriteExt;
+    let addr = serve_with(|s| s.with_body_idle_timeout(std::time::Duration::from_millis(300))).await;
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    socket
+        .write_all(b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe")
+        .await
+        .unwrap();
+    assert!(closed_within(&mut socket, std::time::Duration::from_secs(3)).await);
+}
+
+/// Total time is well past the idle window, but bytes keep arriving.
+#[tokio::test]
+async fn a_slow_body_that_keeps_arriving_is_served() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = serve_with(|s| s.with_body_idle_timeout(std::time::Duration::from_millis(400))).await;
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    socket
+        .write_all(b"POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 8\r\n\r\n")
+        .await
+        .unwrap();
+    for b in b"abcdefgh" {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        socket.write_all(&[*b]).await.unwrap();
+    }
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), socket.read_to_end(&mut out)).await;
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.ends_with("abcdefgh"), "{text}");
+}
+
+#[tokio::test]
+async fn an_oversized_upload_is_refused_before_100_continue() {
+    let addr = serve_with(|s| s.with_body_limit(10)).await;
+    let got = raw(
+        addr,
+        b"POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 1000\r\n\r\n",
+    )
+    .await;
+    assert!(got.starts_with("HTTP/1.1 413"), "{got}");
+    assert!(!got.contains("100 Continue"), "{got}");
+}

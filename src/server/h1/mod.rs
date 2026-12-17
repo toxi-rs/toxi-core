@@ -54,6 +54,7 @@ pub(crate) async fn serve<S>(
     socket: &mut TcpStream,
     service: &mut S,
     max_body: usize,
+    body_idle: std::time::Duration,
     cors: Option<&std::sync::Arc<crate::server::adapter::ResolvedCors>>,
 ) -> Result<Outcome, std::io::Error>
 where
@@ -113,13 +114,22 @@ where
             read.advance(parsed.head_len);
         }
 
+        // An upload we are going to refuse should not be invited first.
+        if let parse::Framing::Length(len) = parsed.framing {
+            if max_body > 0 && len > max_body {
+                let _ = too_large(socket, &mut write).await;
+                return Ok(Outcome::Done);
+            }
+        }
+
         if parsed.expects_continue {
             socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
         }
 
-        let body = match io::read_body(socket, &mut read, parsed.framing, max_body).await {
+        let body = match io::read_body(socket, &mut read, parsed.framing, max_body, body_idle).await {
             Ok(body) => body,
             Err(io::BodyError::Io(e)) => return Err(e),
+            Err(io::BodyError::TimedOut) => return Ok(Outcome::Done),
             Err(io::BodyError::TooLarge) => {
                 let _ = too_large(socket, &mut write).await;
                 return Ok(Outcome::Done);

@@ -72,6 +72,7 @@ pub struct Server<S> {
     cors_config: Option<CorsConfig>,
     http_version: HttpVersion,
     max_body_size: usize,
+    body_idle: std::time::Duration,
     workers: Option<usize>,
     max_connections: Option<usize>,
 }
@@ -94,6 +95,7 @@ where
             http_version: HttpVersion::default(),
             max_connections: None,
             max_body_size: 10 * 1024 * 1024, // 10 MB
+            body_idle: std::time::Duration::from_secs(30),
             workers: None,
         }
     }
@@ -133,6 +135,17 @@ where
     /// ```
     pub fn with_body_limit(mut self, max_bytes: usize) -> Self {
         self.max_body_size = max_bytes;
+        self
+    }
+
+    /// How long a request body may go without delivering a byte before the
+    /// connection is dropped. Default is 30 seconds.
+    ///
+    /// This is an idle limit, not a total one: an upload that keeps arriving
+    /// is never cut off, however long it takes. Applies to the built-in
+    /// HTTP/1.1 path.
+    pub fn with_body_idle_timeout(mut self, idle: std::time::Duration) -> Self {
+        self.body_idle = idle.max(std::time::Duration::from_millis(1));
         self
     }
 
@@ -211,6 +224,7 @@ where
             cors: self.cors_config,
             http_version: self.http_version,
             max_body_size: self.max_body_size,
+            body_idle: self.body_idle,
             permits: self
                 .max_connections
                 .map(|n| std::sync::Arc::new(tokio::sync::Semaphore::new(n))),

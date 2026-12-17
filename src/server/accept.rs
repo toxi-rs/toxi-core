@@ -30,6 +30,7 @@ pub(crate) struct Serving<S> {
     pub resolved_cors: Option<std::sync::Arc<super::adapter::ResolvedCors>>,
     pub http_version: HttpVersion,
     pub max_body_size: usize,
+    pub body_idle: std::time::Duration,
     pub permits: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
@@ -41,6 +42,7 @@ impl<S: Clone> Clone for Serving<S> {
             resolved_cors: self.resolved_cors.clone(),
             http_version: self.http_version,
             max_body_size: self.max_body_size,
+            body_idle: self.body_idle,
             permits: self.permits.clone(),
         }
     }
@@ -188,6 +190,7 @@ where
                 &mut stream,
                 &mut service,
                 serving.max_body_size,
+                serving.body_idle,
                 serving.resolved_cors.as_ref(),
             )
             .await

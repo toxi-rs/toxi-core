@@ -2,6 +2,8 @@
 
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, StatusCode};
+use std::time::Duration;
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::parse::Framing;
@@ -24,11 +26,42 @@ pub(crate) enum BodyError {
     TooLarge,
     /// The peer went away mid-body.
     Incomplete,
+    /// Nothing arrived within the idle window.
+    TimedOut,
 }
 
 impl From<std::io::Error> for BodyError {
     fn from(e: std::io::Error) -> Self {
         BodyError::Io(e)
+    }
+}
+
+/// One read, abandoned if nothing arrives within `idle`. The clock restarts
+/// on every call, so it measures silence, not total time.
+///
+/// The read is polled once before any timer exists: data that is already
+/// there costs no timer registration, only a read that would block does.
+async fn fill<S>(socket: &mut S, buf: &mut BytesMut, idle: Duration) -> Result<(), BodyError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use std::future::Future;
+    use std::task::Poll;
+
+    let before = buf.len();
+    let mut read = std::pin::pin!(socket.read_buf(buf));
+    let first = std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
+    let result = match first {
+        Poll::Ready(done) => done,
+        Poll::Pending => match tokio::time::timeout(idle, read).await {
+            Ok(done) => done,
+            Err(_) => return Err(BodyError::TimedOut),
+        },
+    };
+    match result {
+        Err(e) => Err(e.into()),
+        Ok(0) if buf.len() == before => Err(BodyError::Incomplete),
+        Ok(_) => Ok(()),
     }
 }
 
@@ -42,6 +75,7 @@ pub(crate) async fn read_body<S>(
     buf: &mut BytesMut,
     framing: Framing,
     limit: usize,
+    idle: Duration,
 ) -> Result<Bytes, BodyError>
 where
     S: tokio::io::AsyncRead + Unpin,
@@ -53,14 +87,11 @@ where
                 return Err(BodyError::TooLarge);
             }
             while buf.len() < len {
-                let before = buf.len();
-                if socket.read_buf(buf).await? == 0 && buf.len() == before {
-                    return Err(BodyError::Incomplete);
-                }
+                fill(socket, buf, idle).await?;
             }
             Ok(buf.split_to(len).freeze())
         }
-        Framing::Chunked => read_chunked(socket, buf, limit).await,
+        Framing::Chunked => read_chunked(socket, buf, limit, idle).await,
     }
 }
 
@@ -68,6 +99,7 @@ async fn read_chunked<S>(
     socket: &mut S,
     buf: &mut BytesMut,
     limit: usize,
+    idle: Duration,
 ) -> Result<Bytes, BodyError>
 where
     S: tokio::io::AsyncRead + Unpin,
@@ -83,10 +115,7 @@ where
             if buf.len() > MAX_CHUNK_LINE {
                 return Err(BodyError::Malformed);
             }
-            let before = buf.len();
-            if socket.read_buf(buf).await? == 0 && buf.len() == before {
-                return Err(BodyError::Incomplete);
-            }
+            fill(socket, buf, idle).await?;
         };
 
         // The loop above only bounds a line it is still waiting for. A line
@@ -115,10 +144,7 @@ where
                     if buf.len() > MAX_TRAILERS {
                         return Err(BodyError::Malformed);
                     }
-                    let before = buf.len();
-                    if socket.read_buf(buf).await? == 0 && buf.len() == before {
-                        return Err(BodyError::Incomplete);
-                    }
+                    fill(socket, buf, idle).await?;
                 };
                 trailer_bytes = trailer_bytes.saturating_add(end + 2);
                 if trailer_bytes > MAX_TRAILERS {
@@ -144,10 +170,7 @@ where
         };
 
         while buf.len() < need {
-            let before = buf.len();
-            if socket.read_buf(buf).await? == 0 && buf.len() == before {
-                return Err(BodyError::Incomplete);
-            }
+            fill(socket, buf, idle).await?;
         }
         body.extend_from_slice(&buf[..size]);
         if &buf[size..size + 2] != b"\r\n" {
@@ -307,10 +330,12 @@ pub(crate) fn looks_like_h2(buf: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    const IDLE: Duration = Duration::from_secs(30);
+
     async fn read(raw: &str, framing: Framing, limit: usize) -> Result<Bytes, BodyError> {
         let mut socket = std::io::Cursor::new(raw.as_bytes().to_vec());
         let mut buf = BytesMut::new();
-        read_body(&mut socket, &mut buf, framing, limit).await
+        read_body(&mut socket, &mut buf, framing, limit, IDLE).await
     }
 
     #[tokio::test]
@@ -464,7 +489,7 @@ mod tests {
     async fn read_buffered(raw: &[u8], limit: usize) -> Result<Bytes, BodyError> {
         let mut socket = std::io::Cursor::new(raw.to_vec());
         let mut buf = BytesMut::with_capacity(8 * 1024);
-        read_body(&mut socket, &mut buf, Framing::Chunked, limit).await
+        read_body(&mut socket, &mut buf, Framing::Chunked, limit, IDLE).await
     }
 
     #[tokio::test]
