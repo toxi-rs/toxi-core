@@ -276,6 +276,8 @@ where
             return Err(crate::error::Error::InternalServerError("No private keys found".to_string()));
         }
         
+        // same deliberate exception as tls.rs: ring over a C toolchain
+        #[allow(deprecated)]
         let tls_config = ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(cert_chain, rustls::pki_types::PrivateKeyDer::Pkcs8(keys.remove(0)))

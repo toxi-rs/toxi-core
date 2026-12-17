@@ -117,7 +117,7 @@ where
         let (parts, _) = h3_request.into_parts();
 
         // For simplicity, we'll create a basic request body
-        let body = http_body_util::crate::types::Body::empty();
+        let body = crate::types::Body::empty();
         
         let toxi_req = Request::from_parts(parts, body);
 
@@ -168,6 +168,8 @@ pub fn create_tls_config(cert_pem: &str, key_pem: &str) -> Result<ServerConfig> 
         return Err(crate::error::Error::InternalServerError("No private keys found".to_string()));
     }
 
+    // same deliberate exception as tls.rs: ring over a C toolchain
+    #[allow(deprecated)]
     let mut config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(cert_chain, rustls::pki_types::PrivateKeyDer::Pkcs8(keys.remove(0)))
