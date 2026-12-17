@@ -203,6 +203,32 @@ where
     serve_with_hyper(io, serving).await;
 }
 
+// HTTP/2 window sizes.
+//
+// hyper defaults to a 1 MiB connection window and a 1 MiB stream window, so
+// every h2 connection reserves about 2 MiB before it carries a request. That
+// is what put 540 MiB behind 256 connections where the HTTP/1.1 path, reusing
+// two buffers per connection, held 308 MiB across 4096. 256 KiB per stream
+// and 1 MiB per connection keeps a single stream able to fill a fast link
+// while a connection costs a fraction of what it did; adaptive_window lets
+// hyper raise them for the connections that actually need it.
+const H2_STREAM_WINDOW: u32 = 256 * 1024;
+const H2_CONNECTION_WINDOW: u32 = 1024 * 1024;
+
+/// Apply the window and timer settings to an HTTP/2 builder.
+///
+/// Without a timer hyper cannot run its keepalive, so a connection that stops
+/// responding is never reaped.
+fn tune_h2(builder: &mut http2::Builder<TokioExecutor>) -> &mut http2::Builder<TokioExecutor> {
+    builder
+        .initial_stream_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONNECTION_WINDOW)
+        .adaptive_window(true)
+        .timer(hyper_util::rt::TokioTimer::new())
+        .keep_alive_interval(std::time::Duration::from_secs(30))
+        .keep_alive_timeout(std::time::Duration::from_secs(20))
+}
+
 /// hyper serves HTTP/2, upgrades, and everything when the h1 feature is off.
 async fn serve_with_hyper<S, I>(io: TokioIo<I>, serving: Serving<S>)
 where
@@ -233,14 +259,27 @@ where
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn StdError + Send + Sync>)
         }
-        HttpVersion::Http2 => http2::Builder::new(TokioExecutor)
-            .serve_connection(io, hyper_service)
-            .await
-            .map_err(|e| Box::new(e) as Box<dyn StdError + Send + Sync>),
-        HttpVersion::Auto => {
-            hyper_util::server::conn::auto::Builder::new(TokioExecutor)
-                .serve_connection_with_upgrades(io, hyper_service)
+        HttpVersion::Http2 => {
+            let mut builder = http2::Builder::new(TokioExecutor);
+            tune_h2(&mut builder)
+                .serve_connection(io, hyper_service)
                 .await
+                .map_err(|e| Box::new(e) as Box<dyn StdError + Send + Sync>)
+        }
+        HttpVersion::Auto => {
+            let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor);
+            // Same windows as the HTTP/2-only path: an Auto server that
+            // negotiates h2 should not reserve more per connection than one
+            // configured for h2 outright.
+            builder
+                .http2()
+                .initial_stream_window_size(H2_STREAM_WINDOW)
+                .initial_connection_window_size(H2_CONNECTION_WINDOW)
+                .adaptive_window(true)
+                .timer(hyper_util::rt::TokioTimer::new())
+                .keep_alive_interval(std::time::Duration::from_secs(30))
+                .keep_alive_timeout(std::time::Duration::from_secs(20));
+            builder.serve_connection_with_upgrades(io, hyper_service).await
         }
     };
 
