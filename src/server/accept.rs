@@ -25,6 +25,7 @@ pub(crate) struct Serving<S> {
     pub service: S,
     pub cors: Option<crate::router::CorsConfig>,
     pub http_version: HttpVersion,
+    pub max_body_size: usize,
 }
 
 impl<S: Clone> Clone for Serving<S> {
@@ -33,6 +34,7 @@ impl<S: Clone> Clone for Serving<S> {
             service: self.service.clone(),
             cors: self.cors.clone(),
             http_version: self.http_version,
+            max_body_size: self.max_body_size,
         }
     }
 }
@@ -137,7 +139,9 @@ where
     let io = TokioIo::new(stream);
 
     let http_version = serving.http_version;
-    let service = BodyAdapter::new(serving.service).with_cors(serving.cors);
+    let service = BodyAdapter::new(serving.service)
+        .with_cors(serving.cors)
+        .with_body_limit(serving.max_body_size);
     let hyper_service = TowerToHyperService::new(service);
 
     let result: std::result::Result<(), Box<dyn StdError + Send + Sync>> = match http_version {

@@ -110,17 +110,62 @@ impl<T: DeserializeOwned + Send> FromRequest for Query<T> {
     }
 }
 
+/// How much request body the server will read, put here by the server.
+/// Absent means no limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyLimit(pub usize);
+
+/// Read the whole body, refusing anything over the configured limit.
+///
+/// Counts as it streams rather than collecting first, so a chunked body that
+/// never declares a length is held to the same limit as one that does.
+pub(crate) async fn read_body(req: &mut ToxiRequest) -> Result<bytes::Bytes> {
+    use http_body_util::BodyExt;
+
+    let limit = req.extensions().get::<BodyLimit>().map(|l| l.0);
+
+    // A declared length over the limit is refused before a byte is read.
+    if let Some(max) = limit {
+        let declared = req
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok());
+        if let Some(len) = declared {
+            if len > max {
+                return Err(Error::PayloadTooLarge(format!(
+                    "body declares {len} bytes, limit is {max}"
+                )));
+            }
+        }
+    }
+
+    let mut collected = bytes::BytesMut::new();
+    let body = req.body_mut();
+    while let Some(frame) = body.frame().await {
+        let frame = frame
+            .map_err(|e| Error::InternalServerError(format!("Failed to read body: {e}")))?;
+        let Some(chunk) = frame.data_ref() else {
+            continue; // trailers
+        };
+        if let Some(max) = limit {
+            if collected.len() + chunk.len() > max {
+                return Err(Error::PayloadTooLarge(format!(
+                    "body is larger than the {max} byte limit"
+                )));
+            }
+        }
+        collected.extend_from_slice(chunk);
+    }
+    Ok(collected.freeze())
+}
+
 impl<T: DeserializeOwned + Send> FromRequest for Json<T> {
     async fn from_request(req: &mut ToxiRequest) -> Result<Self> {
-        use http_body_util::BodyExt;
-
         // `from_slice` parses from a contiguous buffer in a single pass,
         // whereas `from_reader` pulls byte by byte and measured two orders
         // of magnitude slower on a 10 KB payload.
-        let body = req.body_mut();
-        let bytes = body.collect().await
-            .map_err(|e| Error::InternalServerError(format!("Failed to read body: {}", e)))?
-            .to_bytes();
+        let bytes = read_body(req).await?;
 
         serde_json::from_slice(&bytes)
             .map(Json)
@@ -197,8 +242,6 @@ pub struct Form<T>(pub T);
 
 impl<T: DeserializeOwned + Send> FromRequest for Form<T> {
     async fn from_request(req: &mut ToxiRequest) -> Result<Self> {
-        use http_body_util::BodyExt;
-        use bytes::Buf;
         
         // Check content type
         let content_type = req.headers()
@@ -212,12 +255,9 @@ impl<T: DeserializeOwned + Send> FromRequest for Form<T> {
             ));
         }
         
-        let body = req.body_mut();
-        let bytes = body.collect().await
-            .map_err(|e| Error::InternalServerError(format!("Failed to read body: {}", e)))?
-            .aggregate();
-        
-        let body_str = std::str::from_utf8(bytes.chunk())
+        let bytes = read_body(req).await?;
+
+        let body_str = std::str::from_utf8(&bytes)
             .map_err(|e| Error::BadRequest(format!("Invalid UTF-8 in form data: {}", e)))?;
         
         serde_urlencoded::from_str(body_str)
@@ -293,15 +333,9 @@ pub struct Body<T>(pub T);
 
 impl FromRequest for Body<String> {
     async fn from_request(req: &mut ToxiRequest) -> Result<Self> {
-        use http_body_util::BodyExt;
-        use bytes::Buf;
-        
-        let body = req.body_mut();
-        let bytes = body.collect().await
-            .map_err(|e| Error::InternalServerError(format!("Failed to read body: {}", e)))?
-            .aggregate();
-        
-        let body_str = std::str::from_utf8(bytes.chunk())
+        let bytes = read_body(req).await?;
+
+        let body_str = std::str::from_utf8(&bytes)
             .map_err(|e| Error::InternalServerError(format!("Invalid UTF-8 in body: {}", e)))?
             .to_string();
         
@@ -312,13 +346,8 @@ impl FromRequest for Body<String> {
 /// Extract raw request body as `Vec<u8>`
 impl FromRequest for Body<Vec<u8>> {
     async fn from_request(req: &mut ToxiRequest) -> Result<Self> {
-        use http_body_util::BodyExt;
-        
-        let body = req.body_mut();
-        let bytes = body.collect().await
-            .map_err(|e| Error::InternalServerError(format!("Failed to read body: {}", e)))?
-            .to_bytes();
-        
+        let bytes = read_body(req).await?;
+
         Ok(Body(bytes.to_vec()))
     }
 }

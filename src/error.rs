@@ -49,6 +49,11 @@ pub enum Error {
     /// Maps to HTTP 409.
     #[error("Resource conflict: {0}")]
     Conflict(String),
+    /// The request body is larger than the server will accept.
+    ///
+    /// Maps to HTTP 413.
+    #[error("Payload too large: {0}")]
+    PayloadTooLarge(String),
     /// Input validation failed.
     ///
     /// Maps to HTTP 422.
@@ -127,6 +132,7 @@ impl Error {
             Error::Conflict(_) => hyper::StatusCode::CONFLICT,
             Error::Validation(_) => hyper::StatusCode::UNPROCESSABLE_ENTITY,
             Error::RateLimited(_) => hyper::StatusCode::TOO_MANY_REQUESTS,
+            Error::PayloadTooLarge(_) => hyper::StatusCode::PAYLOAD_TOO_LARGE,
             Error::ServiceUnavailable(_) => hyper::StatusCode::SERVICE_UNAVAILABLE,
             Error::MethodNotAllowed(_) => hyper::StatusCode::METHOD_NOT_ALLOWED,
             Error::InternalServerError(_)
@@ -163,6 +169,7 @@ pub fn render_ignition_error(error: &Error) -> String {
         Error::Conflict(_) => "Conflict",
         Error::Validation(_) => "Validation Error",
         Error::RateLimited(_) => "Rate Limited",
+        Error::PayloadTooLarge(_) => "Payload Too Large",
         Error::ServiceUnavailable(_) => "Service Unavailable",
         Error::MethodNotAllowed(_) => "Method Not Allowed",
         Error::Hyper(_) => "Hyper Protocol Error",

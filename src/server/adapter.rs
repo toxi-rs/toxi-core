@@ -17,6 +17,9 @@ use crate::types::{ToxiRequest, ToxiResponse};
 pub struct BodyAdapter<S> {
     inner: S,
     cors: Option<Arc<ResolvedCors>>,
+    // 0 means no limit. with_body_limit used to store a number that nothing
+    // ever read, so every server accepted a body of any size.
+    max_body_size: usize,
 }
 
 /// CORS headers resolved once at configuration time.
@@ -58,7 +61,14 @@ impl<S> BodyAdapter<S> {
         Self {
             inner: service,
             cors: None,
+            max_body_size: 0,
         }
+    }
+
+    /// Refuse request bodies larger than this. 0 means no limit.
+    pub fn with_body_limit(mut self, max_bytes: usize) -> Self {
+        self.max_body_size = max_bytes;
+        self
     }
 
     /// Attach a CORS configuration to this adapter.
@@ -135,8 +145,13 @@ where
         // error path costs an atomic increment rather than an allocation.
         let method = req.method().clone();
         let uri = req.uri().clone();
+        let max_body_size = self.max_body_size;
 
-        let req = req.map(|b| b.boxed());
+        let mut req = req.map(|b| b.boxed());
+        if max_body_size > 0 {
+            req.extensions_mut()
+                .insert(crate::extract::BodyLimit(max_body_size));
+        }
         let fut = self.inner.call(req);
         let cors = self.cors.clone();
 
@@ -145,7 +160,7 @@ where
                 Ok(response) => {
                     let mut hyper_response: hyper::Response<crate::types::BoxBody> = response.into();
                     // Add CORS headers to successful responses
-                    let adapter = BodyAdapter { inner: (), cors: cors.clone() };
+                    let adapter = BodyAdapter { inner: (), cors: cors.clone(), max_body_size: 0 };
                     adapter.add_cors_to_response(&mut hyper_response);
                     Ok(hyper_response)
                 },
@@ -167,13 +182,13 @@ where
                             .unwrap();
                         
                         // Add CORS headers to error responses too
-                        let adapter = BodyAdapter { inner: (), cors: cors.clone() };
+                        let adapter = BodyAdapter { inner: (), cors: cors.clone(), max_body_size: 0 };
                         adapter.add_cors_to_response(&mut res);
                         Ok(res)
                     } else {
                         let mut error_response: hyper::Response<crate::types::BoxBody> = ToxiResponse::from(error).into();
                         // Add CORS headers to error responses
-                        let adapter = BodyAdapter { inner: (), cors };
+                        let adapter = BodyAdapter { inner: (), cors, max_body_size: 0 };
                         adapter.add_cors_to_response(&mut error_response);
                         Ok(error_response)
                     }

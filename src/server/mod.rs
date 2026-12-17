@@ -196,6 +196,7 @@ where
             service: self.service,
             cors: self.cors_config,
             http_version: self.http_version,
+            max_body_size: self.max_body_size,
         };
 
         if count > 1 {
