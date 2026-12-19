@@ -30,6 +30,9 @@ pub struct WebSocket<S> {
     // at a time, so a client that never pipelines stops being asked.
     misses: u8,
     since_probe: u16,
+    // Batching is only safe once something is reading: `recv` is what
+    // flushes. A handler that only ever pushes never calls it.
+    reading: bool,
 }
 
 /// What [`crate::extract::WebSocketUpgrade::on_upgrade_socket`] hands a handler.
@@ -46,11 +49,13 @@ where
             unflushed: false,
             misses: 0,
             since_probe: 0,
+            reading: false,
         }
     }
 
     /// The next message, or `None` once the connection is done.
     pub async fn recv(&mut self) -> Option<Result<Message, WsError>> {
+        self.reading = true;
         if self.unflushed && self.worth_probing() {
             // Whatever the last read decoded is handed over first, with no
             // write in between: that is what lets one wakeup answer a batch.
@@ -89,9 +94,18 @@ where
         false
     }
 
-    /// Queue a message. It leaves with the next flush, which [`Self::recv`]
-    /// does before it blocks.
+    /// Send a message.
+    ///
+    /// Once the handler has called [`Self::recv`] this queues the frame and
+    /// lets the next `recv` write it, which is what batches a pipelined
+    /// exchange into one write. Before the first `recv`, and so for a
+    /// handler that only ever pushes, it writes immediately: nothing else
+    /// would, and a queued frame would sit there for the life of the
+    /// connection.
     pub async fn send(&mut self, msg: Message) -> Result<(), WsError> {
+        if !self.reading {
+            return self.inner.send(msg).await;
+        }
         self.unflushed = true;
         self.inner.feed(msg).await
     }

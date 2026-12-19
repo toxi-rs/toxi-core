@@ -6,6 +6,11 @@ which remains the full documentation hub.
 
 ## 4.0.0 - 2026-12-18
 
+### Fixed
+
+- `Path<i64>`, `Path<String>` and every other single scalar failed with "invalid type: map, expected i64" on a route like `/boards/:id`, which is the most common shape there is. The scalar methods on the parameter deserializer were forwarded to `deserialize_any`, which hands back the whole parameter map. They now take the one captured segment, and say so plainly when the route captured a different number.
+- A `ws::WebSocket` handler that only ever sends, which is what a notification or live-updates socket is, transmitted nothing at all. `send` queued the frame for the next `recv` to flush, and a handler that never reads never calls `recv`, so every frame sat in the write buffer for the life of the connection with no error anywhere. `send` now writes immediately until the handler takes its first `recv`; after that it batches exactly as before, so the pipelined numbers are unchanged.
+
 ### Security
 
 - Chunked trailers were read with no limit, so one client could pin a core and grow memory without bound. Capped at 8 KiB.

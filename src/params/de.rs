@@ -78,11 +78,60 @@ impl<'de> Deserializer<'de> for &'de Params {
         visitor.visit_some(self)
     }
 
-    // A handler asking for a single scalar - `Path<String>`, `Path<u32>` - only
-    // makes sense when the route declares exactly one parameter.
+    // A handler asking for a single scalar - `Path<String>`, `Path<u32>` -
+    // only makes sense when the route declares exactly one parameter, so
+    // hand that one segment over rather than the whole map. Forwarding
+    // these to `deserialize_any` sent a map to an i64 visitor instead,
+    // which is what `Path<i64>` on `/thing/:id` used to fail with.
+    sole_param! {
+        deserialize_bool, deserialize_i8, deserialize_i16, deserialize_i32,
+        deserialize_i64, deserialize_i128, deserialize_u8, deserialize_u16,
+        deserialize_u32, deserialize_u64, deserialize_u128, deserialize_f32,
+        deserialize_f64, deserialize_char, deserialize_str, deserialize_string,
+        deserialize_bytes, deserialize_byte_buf, deserialize_enum_sole,
+    }
+
     forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf unit unit_struct enum identifier ignored_any
+        unit unit_struct identifier ignored_any
+    }
+}
+
+/// Delegate a scalar request to the one captured segment.
+macro_rules! sole_param {
+    ($($method:ident),* $(,)?) => {
+        $(sole_param!(@one $method);)*
+    };
+    (@one deserialize_enum_sole) => {
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            name: &'static str,
+            variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, ParamsError> {
+            self.sole()?.deserialize_enum(name, variants, visitor)
+        }
+    };
+    (@one $method:ident) => {
+        fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ParamsError> {
+            self.sole()?.$method(visitor)
+        }
+    };
+}
+use sole_param;
+
+trait SoleParam<'de> {
+    fn sole(self) -> Result<Captured<'de>, ParamsError>;
+}
+
+impl<'de> SoleParam<'de> for &'de Params {
+    fn sole(self) -> Result<Captured<'de>, ParamsError> {
+        match self.entries.as_slice() {
+            [(name, value)] => Ok(Captured { name, value }),
+            other => Err(ParamsError::shape(format!(
+                "the handler asked for a single path parameter but the route captured {}",
+                other.len()
+            ))),
+        }
     }
 }
 

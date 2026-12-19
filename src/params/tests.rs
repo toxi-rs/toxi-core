@@ -107,3 +107,27 @@ fn the_last_duplicate_name_wins() {
     let p = params(&[("id", "first"), ("id", "second")]);
     assert_eq!(p.get("id").unwrap().get(), "second");
 }
+
+#[test]
+fn a_single_parameter_deserializes_into_a_scalar() {
+    let p = params(&[("id", "42")]);
+    assert_eq!(i64::deserialize(&p).unwrap(), 42);
+    assert_eq!(u32::deserialize(&p).unwrap(), 42);
+
+    let p = params(&[("slug", "hello")]);
+    assert_eq!(String::deserialize(&p).unwrap(), "hello");
+}
+
+#[test]
+fn a_scalar_against_several_parameters_says_so() {
+    let p = params(&[("a", "1"), ("b", "2")]);
+    let err = i64::deserialize(&p).unwrap_err().to_string();
+    assert!(err.contains("single path parameter"), "{err}");
+}
+
+#[test]
+fn a_scalar_that_does_not_parse_names_the_parameter() {
+    let p = params(&[("id", "abc")]);
+    let err = i64::deserialize(&p).unwrap_err().to_string();
+    assert!(err.contains("id"), "{err}");
+}

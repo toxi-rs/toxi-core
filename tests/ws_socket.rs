@@ -144,3 +144,69 @@ async fn close_is_answered() {
         Some(Err(_)) => {}
     }
 }
+
+/// A handler that only ever pushes. Nothing calls `recv`, so nothing else
+/// is going to flush for it, and every frame has to go out on its own.
+#[tokio::test]
+async fn a_push_only_handler_reaches_the_client() {
+    use toxi_core::extract::WebSocketUpgrade;
+    use toxi_core::router::Router;
+
+    let mut router = Router::new();
+    router.get("/push", |ws: WebSocketUpgrade| async move {
+        ws.on_upgrade_socket(|mut socket, _extensions| async move {
+            for i in 0..3 {
+                if socket.send(Message::Text(format!("tick {i}"))).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Stay open: a notification socket does not close after pushing.
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        })
+    });
+
+    let (addr, _stop) = serve(router).await;
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/push")).await.unwrap();
+
+    for i in 0..3 {
+        let got = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+            .await
+            .unwrap_or_else(|_| panic!("push {i} never arrived"))
+            .expect("stream ended")
+            .expect("frame");
+        assert_eq!(got, Message::Text(format!("tick {i}")));
+    }
+}
+
+/// The greeting a handler sends before it starts reading has to arrive
+/// before the client says anything.
+#[tokio::test]
+async fn a_greeting_sent_before_the_first_recv_arrives() {
+    use toxi_core::extract::WebSocketUpgrade;
+    use toxi_core::router::Router;
+
+    let mut router = Router::new();
+    router.get("/greet", |ws: WebSocketUpgrade| async move {
+        ws.on_upgrade_socket(|mut socket, _extensions| async move {
+            let _ = socket.send(Message::Text("hello".into())).await;
+            while let Some(Ok(msg)) = socket.recv().await {
+                if msg.is_close() {
+                    break;
+                }
+            }
+        })
+    });
+
+    let (addr, _stop) = serve(router).await;
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/greet")).await.unwrap();
+
+    let got = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+        .await
+        .expect("greeting never arrived")
+        .expect("stream ended")
+        .expect("frame");
+    assert_eq!(got, Message::Text("hello".into()));
+}
