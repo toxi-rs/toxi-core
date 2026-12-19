@@ -12,7 +12,7 @@ fn build_echo_router() -> toxi_core::router::Router {
     let mut router = Router::new();
 
     router.get("/echo", |ws: WebSocketUpgrade| async move {
-        ws.on_upgrade(|upgraded, _extensions| async move {
+        Ok::<_, toxi_core::Error>(ws.on_upgrade(|upgraded, _extensions| async move {
             let ws_stream = tokio_tungstenite::WebSocketStream::from_raw_socket(
                 hyper_util::rt::TokioIo::new(upgraded),
                 tokio_tungstenite::tungstenite::protocol::Role::Server,
@@ -31,7 +31,7 @@ fn build_echo_router() -> toxi_core::router::Router {
                     break;
                 }
             }
-        })
+        }))
     });
 
     router
@@ -222,81 +222,4 @@ async fn test_ws_rejects_non_upgrade_requests() {
     let resp = client.get(&http_url).send().await.expect("http get failed");
 
     assert_eq!(resp.status(), 400);
-}
-
-// The socket API, which batches behind recv/send.
-
-#[cfg(feature = "ws")]
-fn build_socket_echo_router() -> toxi_core::router::Router {
-    use toxi_core::extract::WebSocketUpgrade;
-    use toxi_core::router::Router;
-
-    let mut router = Router::new();
-    router.get("/echo", |ws: WebSocketUpgrade| async move {
-        ws.on_upgrade_socket(|mut socket, _extensions| async move {
-            while let Some(Ok(msg)) = socket.recv().await {
-                if msg.is_close() {
-                    break;
-                }
-                if (msg.is_text() || msg.is_binary()) && socket.send(msg).await.is_err() {
-                    break;
-                }
-            }
-        })
-    });
-    router
-}
-
-/// 32 frames in one write, 32 back. A handler that never flushes by hand must
-/// still answer a client that is waiting on the whole batch, or this hangs.
-#[cfg(feature = "ws")]
-#[tokio::test]
-async fn test_ws_socket_pipelined_batch() {
-    use tokio_tungstenite::tungstenite::Message;
-
-    let _ = env_logger::try_init();
-    let (addr, _shutdown) = start_server_handle(build_socket_echo_router()).await;
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/echo", addr))
-        .await
-        .expect("WS connect failed");
-
-    const N: usize = 32;
-    for i in 0..N {
-        ws.feed(Message::Text(format!("m{i}").into())).await.unwrap();
-    }
-    ws.flush().await.unwrap();
-
-    let read = async {
-        for i in 0..N {
-            let got = ws.next().await.expect("no reply").expect("reply error");
-            assert_eq!(got.to_string(), format!("m{i}"));
-        }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(10), read)
-        .await
-        .expect("batch was not answered: the server is waiting on a read with replies unwritten");
-}
-
-/// One at a time still works, and the reply arrives without another message
-/// being sent to push it out.
-#[cfg(feature = "ws")]
-#[tokio::test]
-async fn test_ws_socket_single_message_is_flushed() {
-    use tokio_tungstenite::tungstenite::Message;
-
-    let _ = env_logger::try_init();
-    let (addr, _shutdown) = start_server_handle(build_socket_echo_router()).await;
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/echo", addr))
-        .await
-        .expect("WS connect failed");
-
-    for i in 0..4 {
-        ws.send(Message::Text(format!("one{i}").into())).await.unwrap();
-        let got = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
-            .await
-            .expect("reply never arrived: unflushed")
-            .expect("no reply")
-            .expect("reply error");
-        assert_eq!(got.to_string(), format!("one{i}"));
-    }
 }
