@@ -129,7 +129,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// }
 /// ```
 ///
-/// It answers 500. A [`Error`] put through it keeps its own status, so
+/// It answers 500. A Toxi [`Error`] put through it keeps its own status, so
 /// `Err(Error::NotFound(..))?` inside such a handler is still a 404.
 pub struct AnyError(Box<dyn std::error::Error + Send + Sync>);
 
