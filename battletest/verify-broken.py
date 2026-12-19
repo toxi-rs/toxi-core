@@ -272,19 +272,49 @@ def test_outcome(names):
 
 
 def busy_neighbours():
-    """Anyone else building, testing or benchmarking this tree.
+    """Anyone whose work could see the defect this is about to apply.
 
     toxi-core is shared with other agents. While a defect is applied here
-    their `cargo build` picks it up, and a throughput run against a server
-    built from a mutated source produces numbers that are worse than
-    meaningless, because they look plausible. Refuse to start.
+    their build picks it up, and a throughput run against a server built
+    from mutated source produces numbers that are worse than meaningless,
+    because they look plausible. Refuse to start.
+
+    Only work that can actually reach this crate counts: a cargo process
+    whose working directory is inside it, or one naming it on the command
+    line, or any load generator at all, since a benchmark is the case where
+    a wrong number does the most damage. A cargo build of some unrelated
+    crate is not a reason to stop.
     """
-    out = subprocess.run(["pgrep", "-af", "cargo|oha|wrk|smoke"],
+    out = subprocess.run(["pgrep", "-a", "cargo|oha|wrk|h2load|smoke"],
                          capture_output=True, text=True).stdout
-    mine = str(os.getpid())
-    return [line for line in out.splitlines()
-            if line and mine not in line.split()[0]
-            and "verify-broken" not in line]
+    core = os.path.realpath(CORE)
+    mine = os.getpid()
+    busy = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        pid, _, cmd = line.partition(" ")
+        try:
+            if int(pid) == mine:
+                continue
+        except ValueError:
+            continue
+        if "verify-broken" in cmd:
+            continue
+        # a load generator anywhere is always worth stopping for
+        if any(tool in cmd for tool in ("oha", "wrk", "h2load", "smoke")):
+            busy.append(line)
+            continue
+        if core in cmd:
+            busy.append(line)
+            continue
+        try:
+            cwd = os.path.realpath(os.readlink(f"/proc/{pid}/cwd"))
+        except OSError:
+            continue
+        if cwd == core or cwd.startswith(core + os.sep):
+            busy.append(line)
+    return busy
 
 
 def main():

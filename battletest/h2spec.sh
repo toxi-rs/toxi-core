@@ -15,11 +15,25 @@
 #
 # h2spec expects prior-knowledge h2 on a cleartext port, which is what
 # BT_VERSION=h2 serves.
+#
+# Point it at /drain, not /. The 8.1 cases send a follow up HEADERS frame on
+# a stream they expect to still be open. A handler that answers without
+# reading the request body makes hyper finish and reset the stream first,
+# and h2 then ignores frames on a locally reset stream, which RFC 9113 5.1
+# requires it to do. The result is two failures that say nothing about the
+# check being tested, and they come and go with the race. /drain reads the
+# body before answering. Measured: / gives 144 of 147, /drain gives 146.
+#
+# Worth running against both BT_VERSION=h2, which hands the socket straight
+# to hyper, and BT_VERSION=auto, which goes through our own preface
+# detection and handover. They scored the same, which is the evidence that
+# the handover costs nothing.
 
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CORE="$HERE/.."
 PORT="${BT_PORT:-9320}"
+PATH_UNDER_TEST="${H2SPEC_PATH:-/drain}"
 MODE="${1:-binary}"
 export CARGO_INCREMENTAL=0
 
@@ -39,10 +53,10 @@ done
 case "$MODE" in
   docker)
     sudo docker run --rm --network host summerwind/h2spec \
-      -h 127.0.0.1 -p "$PORT" --strict --timeout 5
+      -h 127.0.0.1 -p "$PORT" -P "$PATH_UNDER_TEST" --strict --timeout 5
     ;;
   binary)
-    "${H2SPEC:-h2spec}" -h 127.0.0.1 -p "$PORT" --strict --timeout 5
+    "${H2SPEC:-h2spec}" -h 127.0.0.1 -p "$PORT" -P "$PATH_UNDER_TEST" --strict --timeout 5
     ;;
   *)
     echo "usage: h2spec.sh [docker|binary]"; exit 2
