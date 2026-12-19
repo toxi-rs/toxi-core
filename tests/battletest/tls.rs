@@ -12,10 +12,7 @@ use toxi_core::{HttpVersion, Router};
 use super::common::{free_port, router};
 
 fn certs_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("battletest/certs")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("battletest/certs")
 }
 
 fn have_certs() -> bool {

@@ -52,10 +52,7 @@ fn seed() -> u64 {
 }
 
 fn save(name: &str, input: &[u8]) -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("battletest/out");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("battletest/out");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(name);
     let _ = std::fs::write(&path, input);

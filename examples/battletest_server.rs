@@ -22,6 +22,16 @@ async fn hello() -> Result<Response> {
     Ok(Response::text("Hello, World!"))
 }
 
+/// Reads the request body before answering. h2spec's 8.1 cases send a
+/// follow-up HEADERS frame on a stream it expects to still be open; a
+/// handler that answers without reading the body makes hyper reset the
+/// stream first, and h2 then ignores the follow-up by design, so the case
+/// fails for a reason that has nothing to do with the check being tested.
+async fn drain_then_hello(body: toxi_core::extract::Body<Vec<u8>>) -> Result<Response> {
+    let _ = body.0.len();
+    Ok(Response::text("Hello, World!"))
+}
+
 async fn blob(Query(spec): Query<Spec>) -> Result<Response> {
     let id = spec.id.unwrap_or(0);
     let size = spec.size.unwrap_or(16);
@@ -44,6 +54,8 @@ fn routes() -> Router {
     let mut router = Router::new();
     router.get("/", hello);
     router.get("/hello", hello);
+    router.get("/drain", drain_then_hello);
+    router.post("/drain", drain_then_hello);
     router.get("/blob", blob);
     router.post("/echo", echo);
     router

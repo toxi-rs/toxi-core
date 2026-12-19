@@ -1,2 +1,5 @@
 /target
 /.cargo
+/battletest/certs
+/battletest/out
+/battletest/.restore

@@ -125,10 +125,7 @@ fn the_server_survives_running_out_of_descriptors() {
 /// liveness check does not see that, so this drives a real handshake.
 #[test]
 fn the_tls_listener_survives_running_out_of_descriptors() {
-    let certs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("battletest/certs");
+    let certs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("battletest/certs");
     if !certs.join("cert.pem").exists() {
         eprintln!("no test certificate, skipping");
         return;
