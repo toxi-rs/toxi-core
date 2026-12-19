@@ -15,7 +15,7 @@ fn echo_router() -> toxi_core::router::Router {
 
     let mut router = Router::new();
     router.get("/echo", |ws: WebSocketUpgrade| async move {
-        Ok(ws.on_upgrade_socket(|mut socket, _extensions| async move {
+        ws.on_upgrade_socket(|mut socket, _extensions| async move {
             while let Some(Ok(msg)) = socket.recv().await {
                 if msg.is_close() {
                     break;
@@ -24,7 +24,7 @@ fn echo_router() -> toxi_core::router::Router {
                     break;
                 }
             }
-        }))
+        })
     });
     router
 }
