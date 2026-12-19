@@ -1,7 +1,7 @@
 # Changelog: `toxi-core`
 
 Per-crate history extracted from the monolith changelog
-([meshackbahati/toxi](https://github.com/meshackbahati/toxi/blob/main/CHANGELOG.md)),
+([toxi-rs/toxi-core](https://github.com/toxi-rs/toxi-core/blob/main/CHANGELOG.md)),
 which remains the full documentation hub.
 
 ## 4.0.0 - 2026-12-18
@@ -13,18 +13,14 @@ which remains the full documentation hub.
 - A handler's own `Content-Length` framed the response, so one that did not match the body let the handler split the response.
 - Missing or repeated `Host` was accepted, which lets a front proxy route on the header this server did not read. Both are 400.
 - An absolute-form target whose authority disagreed with `Host` was served. 400.
-- Nothing timed out the request head, so one byte held a socket and a task for the life of the process. Slowloris. 75 seconds now on both cleartext paths, the HTTP/1.1 codec and the hyper one. `SecureServer` is not covered, see the note below.
+- Nothing timed out the request head, so one byte held a socket and a task for the life of the process. Slowloris. 75 seconds now on every path: the HTTP/1.1 codec, the cleartext hyper one and both `SecureServer` paths, which had no head timeout at all.
 - An `accept()` error ended that worker's accept loop and dropped every connection on it, reachable with EMFILE and process-wide. Logged and survived now.
 - The TLS listener had the same hole and never got the fix. Descriptor exhaustion stopped it serving TLS while the process stayed up and cleartext kept working, so a server under fd pressure served nothing over TLS and still looked healthy. Measured at a 300 fd limit: 200 TLS requests served before the flood, 000 after. With the cleartext listener in scope it took the whole process down.
 - `with_body_limit` was not enforced on the codec path, so an oversized request was read in full. 413 now.
 - A chunk size near `usize::MAX` wrapped both the limit test and the read length.
-
-`SecureServer` in `src/tls.rs` is a separate serving path from `Server`, and
-most of the hardening above does not reach it. It sets no request head
-timeout, no body limit, no read buffer cap and no HTTP/2 window or keepalive
-timer, where the cleartext paths set all of them. It did get the accept loop
-and `TCP_NODELAY` fixes. Treat a TLS listener as unhardened against slowloris
-and oversized bodies until that is closed.
+- `SecureServer` served without a body limit on either of its paths, so `with_body_limit` bounded `Server` and nothing bounded a TLS listener. Both now take it, defaulting to 10 MB as `Server` does.
+- `SecureServer::listen_http`, the cleartext fallback taken when no TLS config is set, still ended its accept loop on an `accept()` error. Same EMFILE hole as the other two loops, and it was the last one left. It logs, backs off 100ms and continues, and it sets `TCP_NODELAY`, which it never did.
+- `SecureServer` capped no read buffer, where the cleartext path caps at 32 KiB, so a burst of TLS connections could each pin far more than that.
 
 ### Added
 
@@ -33,6 +29,7 @@ and oversized bodies until that is closed.
 - A `grpc` feature, off by default: `grpc::unary` wraps an async `fn(Req) -> Result<Res>` into a handler `router.post` takes, and `decode`, `reply`, `status`, `encode_frame` and `decode_frame` are there for a handler that wants the framing itself. Length-prefixed messages, `grpc-status` in trailers, a 4 MiB receive cap (`grpc::MAX_MESSAGE`) and a `content-type` check, over the existing h2 and h2c paths. It pulls in `prost` and nothing else, so a unary service no longer means taking tonic and a second HTTP stack.
 - `Http3Server::with_body_limit`, matching the cap the TCP paths already took.
 - `SecureServer::with_workers`, how many TLS accept loops to run. One per core by default.
+- `SecureServer::with_body_limit`, 10 MB by default, matching `Server`. A TLS listener had no body limit at all before.
 
 HTTP/3 is correct and fast but not feature complete. What it does not do yet:
 one quinn `Endpoint` means a single UDP socket, with none of the SO_REUSEPORT
@@ -44,7 +41,7 @@ with quinn's transport parameters left at their defaults.
 
 - **Breaking:** refused with 400 on HTTP/1.1: `CONNECT`, `TRACE` with a body, `*` as a target for anything but `OPTIONS`, a chunk size with a leading `+` or whitespace, an over-long chunk extension, trailers past 8 KiB.
 - An oversized `Content-Length` gets 413 before `100 Continue` is sent.
-- HTTP/2 windows are set rather than left at hyper's defaults: 256 KiB per stream, 1 MiB per connection, on both cleartext h2 paths, the `Http2` one and the `Auto` one. Both get a timer too, without which keepalive never ran. The TLS h2 path is not covered and still runs on hyper's defaults.
+- HTTP/2 windows are set rather than left at hyper's defaults: 256 KiB per stream, 1 MiB per connection, with a timer and a 30 second keepalive, on all three h2 paths. The two cleartext ones go through `tune_h2()`; the TLS one sets the same values inline, because `src/tls.rs` has its own `TokioExecutor` type and cannot call `tune_h2()`, so the two have to be kept in step by hand.
 - `adaptive_window` is now a deliberate split by transport. The cleartext `Auto` builder keeps it, because issue #797 measured adaptive windows good on cleartext, and `tune_h2()`, which configures the cleartext `Http2` path, no longer sets it. The evidence is transport dependent: h2 issue #975 reproduces a permanent connection deadlock about 1 run in 3 over TLS and 0 in 18 over plain TCP, and it measured 3.5 to 5% slower on the TLS h2 path.
 - The TLS listener runs one accept loop per core over SO_REUSEPORT, each with a single-threaded runtime behind it, the same as the cleartext path. It ran a single accept loop that handed every connection to a shared pool, so a TLS connection was handshaken on one core and served on another. `SecureServer::with_workers` sets the count.
 - The TLS listener takes a 1024 accept backlog, matching the cleartext path. It was on the default 128.
@@ -56,6 +53,7 @@ with quinn's transport parameters left at their defaults.
 
 - TLS connections never had `TCP_NODELAY` set, which the cleartext path has always set. Small responses sat waiting on delayed ACKs, so a TLS listener under load left throughput on the floor with cores idle.
 - `with_cors` added no headers on a default build, because they were added on a path only hyper reaches.
+- A TLS listener set to `HttpVersion::Http2` advertised no ALPN and so could not negotiate h2. ALPN went out on `Auto` listeners only. Each listener now advertises what it actually serves: `http/1.1` for `Http1`, `h2` for `Http2`, both for `Auto`.
 - HTTP/3 served a connection's streams one at a time. The accept loop awaited each request to completion before taking the next, so the 64 concurrent streams a client is free to open were answered in series. One task per stream now.
 - HTTP/3 threw the request body away before calling the service, so every POST over QUIC saw an empty one.
 - HTTP/3 dropped response trailers, which is where gRPC puts its status.

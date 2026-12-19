@@ -429,6 +429,9 @@ async fn serve_tls_connection<S>(
                 .await
         }
         HttpVersion::Http2 => {
+            // Same values as accept.rs tune_h2. This file has its own
+            // TokioExecutor, so the builder types differ and the function
+            // cannot be shared. Change one, change the other.
             let mut builder = http2::Builder::new(TokioExecutor);
             builder
                 .initial_stream_window_size(256 * 1024)
