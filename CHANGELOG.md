@@ -4,6 +4,63 @@ Per-crate history extracted from the monolith changelog
 ([meshackbahati/toxi](https://github.com/meshackbahati/toxi/blob/main/CHANGELOG.md)),
 which remains the full documentation hub.
 
+## 4.0.0 - 2026-12-18
+
+### Security
+
+- Chunked trailers were read with no limit, so one client could pin a core and grow memory without bound. Capped at 8 KiB.
+- `Transfer-Encoding` split across header lines was read a line at a time, so a request could be framed one way here and another by a proxy in front. Request smuggling.
+- A handler's own `Content-Length` framed the response, so one that did not match the body let the handler split the response.
+- Missing or repeated `Host` was accepted, which lets a front proxy route on the header this server did not read. Both are 400.
+- An absolute-form target whose authority disagreed with `Host` was served. 400.
+- Nothing timed out the request head, so one byte held a socket and a task for the life of the process. Slowloris. 75 seconds now on both cleartext paths, the HTTP/1.1 codec and the hyper one. `SecureServer` is not covered, see the note below.
+- An `accept()` error ended that worker's accept loop and dropped every connection on it, reachable with EMFILE and process-wide. Logged and survived now.
+- The TLS listener had the same hole and never got the fix. Descriptor exhaustion stopped it serving TLS while the process stayed up and cleartext kept working, so a server under fd pressure served nothing over TLS and still looked healthy. Measured at a 300 fd limit: 200 TLS requests served before the flood, 000 after. With the cleartext listener in scope it took the whole process down.
+- `with_body_limit` was not enforced on the codec path, so an oversized request was read in full. 413 now.
+- A chunk size near `usize::MAX` wrapped both the limit test and the read length.
+
+`SecureServer` in `src/tls.rs` is a separate serving path from `Server`, and
+most of the hardening above does not reach it. It sets no request head
+timeout, no body limit, no read buffer cap and no HTTP/2 window or keepalive
+timer, where the cleartext paths set all of them. It did get the accept loop
+and `TCP_NODELAY` fixes. Treat a TLS listener as unhardened against slowloris
+and oversized bodies until that is closed.
+
+### Added
+
+- `Server::max_connections`, a per-worker cap, unset by default.
+- `Server::with_body_idle_timeout`, 30 seconds by default, for HTTP/1.1 request bodies.
+- A `grpc` feature, off by default: `grpc::unary` wraps an async `fn(Req) -> Result<Res>` into a handler `router.post` takes, and `decode`, `reply`, `status`, `encode_frame` and `decode_frame` are there for a handler that wants the framing itself. Length-prefixed messages, `grpc-status` in trailers, a 4 MiB receive cap (`grpc::MAX_MESSAGE`) and a `content-type` check, over the existing h2 and h2c paths. It pulls in `prost` and nothing else, so a unary service no longer means taking tonic and a second HTTP stack.
+- `Http3Server::with_body_limit`, matching the cap the TCP paths already took.
+- `SecureServer::with_workers`, how many TLS accept loops to run. One per core by default.
+
+HTTP/3 is correct and fast but not feature complete. What it does not do yet:
+one quinn `Endpoint` means a single UDP socket, with none of the SO_REUSEPORT
+fan out the TCP paths have; there is no graceful shutdown and no GOAWAY; there
+is no h3spec compliance coverage; and there is no 0-RTT or datagram support,
+with quinn's transport parameters left at their defaults.
+
+### Changed
+
+- **Breaking:** refused with 400 on HTTP/1.1: `CONNECT`, `TRACE` with a body, `*` as a target for anything but `OPTIONS`, a chunk size with a leading `+` or whitespace, an over-long chunk extension, trailers past 8 KiB.
+- An oversized `Content-Length` gets 413 before `100 Continue` is sent.
+- HTTP/2 windows are set rather than left at hyper's defaults: 256 KiB per stream, 1 MiB per connection, on both cleartext h2 paths, the `Http2` one and the `Auto` one. Both get a timer too, without which keepalive never ran. The TLS h2 path is not covered and still runs on hyper's defaults.
+- `adaptive_window` is now a deliberate split by transport. The cleartext `Auto` builder keeps it, because issue #797 measured adaptive windows good on cleartext, and `tune_h2()`, which configures the cleartext `Http2` path, no longer sets it. The evidence is transport dependent: h2 issue #975 reproduces a permanent connection deadlock about 1 run in 3 over TLS and 0 in 18 over plain TCP, and it measured 3.5 to 5% slower on the TLS h2 path.
+- The TLS listener runs one accept loop per core over SO_REUSEPORT, each with a single-threaded runtime behind it, the same as the cleartext path. It ran a single accept loop that handed every connection to a shared pool, so a TLS connection was handshaken on one core and served on another. `SecureServer::with_workers` sets the count.
+- The TLS listener takes a 1024 accept backlog, matching the cleartext path. It was on the default 128.
+- Connection buffers on the HTTP/1.1 codec path no longer allocate a write buffer until there is a response to write. A connection that is only held open never allocates one. Measured at 5000 idle connections: 5.8 KB of resident memory per connection down to 3.9 KB. The read buffer keeps its 8 KiB, because `read_buf` on a buffer with no spare capacity reads nothing.
+- Connection buffers return to 8 KiB after four small requests when either has grown past 64 KiB. This is a memory and throughput trade, not a free win: measured at 1.72 MB to 0.60 MB resident per connection after a 1 MiB request, but repeated 1 MiB requests on one connection go from 23.5k to 10.3k req/s, because the buffer is handed back and regrown. Workloads that stream large bodies back to back should know that.
+- Dropped `hyper-tungstenite` and `tungstenite`. Neither was used, the upgrade is built on `hyper::upgrade`. A default build compiles no tungstenite, and one with toxi-realtime compiles one copy instead of three.
+
+### Fixed
+
+- TLS connections never had `TCP_NODELAY` set, which the cleartext path has always set. Small responses sat waiting on delayed ACKs, so a TLS listener under load left throughput on the floor with cores idle.
+- `with_cors` added no headers on a default build, because they were added on a path only hyper reaches.
+- HTTP/3 served a connection's streams one at a time. The accept loop awaited each request to completion before taking the next, so the 64 concurrent streams a client is free to open were answered in series. One task per stream now.
+- HTTP/3 threw the request body away before calling the service, so every POST over QUIC saw an empty one.
+- HTTP/3 dropped response trailers, which is where gRPC puts its status.
+- `Server::listen_h3` set no ALPN on its rustls config. A QUIC handshake with no ALPN is refused by every HTTP/3 client, so that listener could not be reached at all. `Http3Server::listen` now sets `h3` itself rather than trusting the caller, which covers both entry points.
+
 ## 3.2.2 - 2026-12-17
 
 ### Changed
@@ -21,7 +78,7 @@ which remains the full documentation hub.
   before looking for the preface, and httparse reads `PRI * HTTP/2.0` as a
   request whose version it refuses. The preface is checked first now.
 
-## 3.2.0 - 2026-12-17
+## 3.2.0 - 2026-12-16
 
 > **This release breaks source compatibility with 3.1.** It is a minor version
 > by project convention, not by semver, so `cargo update` will pick it up.
@@ -52,14 +109,13 @@ which remains the full documentation hub.
 - Failed requests are logged where they fail, with the method, path, status and the whole source chain. Routine client disconnects dropped from `warn` to `debug`.
 - `tower-http` is gone - it was pulled in with `features = ["full"]` and never referenced. `tokio`, `hyper` and `hyper-util` are down to the features actually used, and `http3` is no longer a default feature.
 
-## 3.1.9
+## 3.1.11 - 2026-09-29
 
-- **toxi-core** (`3.1.9`): idle keep-alive connections reap after a
-  75-second header read timeout. Without it, connection counts
-  accumulate without bound across load generations and memory grows
-  with them. No public API change.
+### Added
+- `RequestExt::json::<T>()` parses the body as JSON, so handlers map
+  request bodies without importing a JSON library.
 
-## [3.1.10] - 2026-09-28
+## 3.1.10 - 2026-09-28
 
 - **toxi-core** (`3.1.10`): router dispatch borrows the request path
   instead of copying it per request and answers misses without a
@@ -68,7 +124,15 @@ which remains the full documentation hub.
   instead of cloning the parameter map; cookie map pre-sizes from the
   separator count. No public API change.
 
-## 3.1.8
+## 3.1.9 - 2026-09-28
+
+- **toxi-core** (`3.1.9`): idle keep-alive connections reap after a
+  75-second header read timeout. Without it, connection counts
+  accumulate without bound across load generations and memory grows
+  with them. No public API change.
+
+
+## 3.1.8 - 2026-09-27
 
 - **toxi-core** (`3.1.8`): route table shared by clone instead of
   reallocated per request. `Service::call` cloned the entire routes map
@@ -76,21 +140,21 @@ which remains the full documentation hub.
   mutation, so per-request clones cost one atomic increment. No public
   API change.
 
-## 3.1.7
+## 3.1.7 - 2026-09-26
 
 - **toxi-core** (`3.1.7`): server I/O path tuning. Explicit 1024 listen
   backlog via `TcpSocket` instead of the default bind backlog,
   `TCP_NODELAY` on accepted connections, 32 KB hyper read-buffer cap,
   and allocation-free WebSocket upgrade detection. No public API change.
 
-## 3.1.6
+## 3.1.6 - 2026-09-26
 
 - **toxi-core** (`3.1.6`): TLS configuration installs the ring crypto
   provider explicitly. rustls 0.23 selects no provider by default, with
   the consequence that every HTTPS handshake panicked at runtime. All
   `SecureServer` users are covered by the single install.
 
-## 3.1.5
+## 3.1.5 - 2026-09-24
 
 - **toxi-core** (`3.1.5`): router dispatch uses a boolean `is_match` fast
   path for routes without parameters instead of full capture extraction.
@@ -103,14 +167,11 @@ which remains the full documentation hub.
   10 KB payloads; direction confirmed with p = 0.00, exact magnitude
   pending quiet-box rerun.
 
-## 3.1.4
+## 3.1.4 - 2026-07-31
 
 - **toxi-core** `3.1.2` and `3.1.3` contained a broken BodyAdapter that
   intercepted all WebSocket upgrades with a no-op handler, silently dropping all WS
   connections. Users should upgrade directly to `3.1.4`.
-
-## 3.1.4
-
 - **toxi-core**: BodyAdapter no longer intercepts WebSocket upgrade requests with a default no-op
   handler. WS upgrades now pass through to the router, allowing route handlers (agent,
   sandbox terminal) to receive the `OnUpgrade` future from hyper's request extensions and
@@ -120,9 +181,6 @@ which remains the full documentation hub.
 - **toxi-core**: Added structured logging via the `log` crate. BodyAdapter now emits
   `info!`/`warn!`/`error!` messages for WebSocket upgrade attempts, route dispatch, and
   connection lifecycle events.
-
-## 3.1.4
-
 - **toxi-core**: WebSocket integration tests in `tests/websocket.rs` cover:
   - WS upgrade handshake via `WebSocketUpgrade` extractor
   - Message round-trip (echo server)
@@ -130,18 +188,10 @@ which remains the full documentation hub.
   - Multiple concurrent WS connections
   - Route-based WS dispatch
 - **toxi-core**: `tracing` optional dependency for structured log output (default-off feature).
-
-## 3.1.4
-
 - **toxi-core**: Diagnostic messages now use `log` crate macros (`info!`, `warn!`, `error!`)
   instead of raw `println!`/`eprintln!`.
 
-## 3.1.0
+## 3.1.0 - 2026-07-28
 
 - **toxi-core** serves HTTP/1.1 connections using the low-level hyper 1.x library. In hyper 1.x, http1::Builder::new().serve_connection(io, service) does not support or honor WebSocket/HTTP upgrades (yielding Error(User(ManualUpgrade)) when an upgrade is attempted).
 
-## [3.1.11] - 2026-09-28
-
-### Added
-- `RequestExt::json::<T>()` parses the body as JSON, so handlers map
-  request bodies without importing a JSON library.

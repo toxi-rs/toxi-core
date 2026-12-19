@@ -320,8 +320,11 @@ fn write_usize(buf: &mut [u8; 20], mut value: usize) -> &[u8] {
 }
 
 /// Does this look like an HTTP/2 connection preface rather than HTTP/1?
+/// hyper only recognises the preface with all of it in one buffer.
+pub(crate) const H2_PREFACE_LEN: usize = 24;
+
 pub(crate) fn looks_like_h2(buf: &[u8]) -> bool {
-    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n";
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     let n = buf.len().min(PREFACE.len());
     n > 0 && buf[..n] == PREFACE[..n]
 }

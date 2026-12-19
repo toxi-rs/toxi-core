@@ -226,7 +226,9 @@ fn tune_h2(builder: &mut http2::Builder<TokioExecutor>) -> &mut http2::Builder<T
     builder
         .initial_stream_window_size(H2_STREAM_WINDOW)
         .initial_connection_window_size(H2_CONNECTION_WINDOW)
-        .adaptive_window(true)
+        // No adaptive_window. It measured 3.5 to 5% slower on the TLS h2
+        // path, and upstream h2 has open reports of a connection deadlock
+        // with it over TLS.
         .timer(hyper_util::rt::TokioTimer::new())
         .keep_alive_interval(std::time::Duration::from_secs(30))
         .keep_alive_timeout(std::time::Duration::from_secs(20))

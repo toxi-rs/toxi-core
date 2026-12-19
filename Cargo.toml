@@ -1,6 +1,6 @@
 [package]
 name = "toxi-core"
-version = "3.2.2"
+version = "4.0.0"
 edition = "2021"
 authors = ["Meshack Bahati Ouma <bahatikylemeshack@gmail.com>"]
 description = "HTTP server, prefix-tree router and typed extractors for the Toxi web framework."
@@ -21,8 +21,6 @@ http-body-util = "0.1.3"
 http-body = "1"
 hyper = { version = "1.8.1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.19", features = ["server", "server-auto", "http1", "http2", "tokio", "service"] }
-hyper-tungstenite = "0.13"
-tungstenite = "0.20"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 serde_urlencoded = "0.7.1"
@@ -36,11 +34,12 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # build and a second provider compiled in that tls.rs never installs.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2.1"
+prost = { version = "0.13", optional = true }
 cookie = "0.18"
 sha1 = "0.10"
 base64 = "0.22"
 log = "0.4"
-toxi-config = { version = "3" }
+toxi-config = { version = "4" }
 
 [dev-dependencies]
 tokio-tungstenite = "0.24"
@@ -95,3 +94,6 @@ h1 = ["dep:httparse"]
 tls-ring = ["rustls/ring", "tokio-rustls/ring"]
 tls-aws-lc = ["rustls/aws-lc-rs", "tokio-rustls/aws-lc-rs"]
 http3 = ["h3", "quinn", "h3-quinn"]
+
+# unary gRPC framing + status trailers over the HTTP/2 server
+grpc = ["dep:prost"]

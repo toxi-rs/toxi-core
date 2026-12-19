@@ -98,6 +98,9 @@ pub mod router;
 /// Supports HTTP/2 via [`HttpVersion`].
 pub mod server;
 
+#[cfg(feature = "grpc")]
+pub mod grpc;
+
 /// TLS/HTTPS support and `SecureServer`.
 ///
 /// Provides [`TlsConfig`](tls::TlsConfig) for loading certificates and
@@ -106,9 +109,9 @@ pub mod tls;
 
 /// Type aliases for requests, responses, and boxed bodies.
 ///
-/// - [`ToxiRequest`] — the framework's request type (`http::Request<BoxBody>`)
-/// - [`ToxiResponse`] — the framework's response type
-/// - [`BoxBody`] — the erased body type used internally
+/// - [`ToxiRequest`], the framework's request type (`http::Request<BoxBody>`)
+/// - [`ToxiResponse`], the framework's response type
+/// - [`BoxBody`], the erased body type used internally
 pub mod types;
 
 /// API versioning with [`ApiVersion`] and [`VersionedRouter`].

@@ -26,7 +26,8 @@ use tower_service::Service;
 use crate::error::Error;
 use crate::types::{Body, ToxiRequest, ToxiResponse};
 
-/// Read and write buffers start here and grow if a connection needs it.
+/// The read buffer starts here and grows if a connection needs it. The
+/// write buffer starts empty and reaches this on its first response.
 const BUFFER: usize = 8 * 1024;
 
 /// Buffers above this are returned to `BUFFER`, but only once a connection
@@ -64,8 +65,14 @@ pub(crate) async fn serve<S>(
 where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error>,
 {
+    // Do not make this lazy. read_buf returns Ok(0) when the buffer has no
+    // spare capacity, and fill reads that as Incomplete, so an empty read
+    // buffer drops every connection on its first read.
     let mut read = BytesMut::with_capacity(BUFFER);
-    let mut write = BytesMut::with_capacity(BUFFER);
+    // The write buffer can be lazy: a connection that is only held open and
+    // never answered needs none. 5000 idle connections measured 5.8 KB of
+    // resident memory each before, 3.9 KB after.
+    let mut write = BytesMut::new();
     let mut small_runs: u8 = 0;
 
     loop {
@@ -76,16 +83,19 @@ where
             // so parsing first means answering a 400 to what is really a
             // protocol handshake, and the client sees that where it expects
             // a SETTINGS frame.
-            if io::looks_like_h2(&read) && read.len() >= 4 {
-                return Ok(Outcome::NotOurProtocol(read));
-            }
-
-            match parse::parse(&read, MAX_HEAD) {
-                Ok(Some(parsed)) => break parsed,
-                Ok(None) => {}
-                Err(refused) => {
-                    let _ = refuse(socket, &mut write, &refused).await;
-                    return Ok(Outcome::Done);
+            if io::looks_like_h2(&read) {
+                // a prefix is neither h2 yet nor HTTP/1.1, so do not parse it
+                if read.len() >= io::H2_PREFACE_LEN {
+                    return Ok(Outcome::NotOurProtocol(read));
+                }
+            } else {
+                match parse::parse(&read, MAX_HEAD) {
+                    Ok(Some(parsed)) => break parsed,
+                    Ok(None) => {}
+                    Err(refused) => {
+                        let _ = refuse(socket, &mut write, &refused).await;
+                        return Ok(Outcome::Done);
+                    }
                 }
             }
 

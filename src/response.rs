@@ -152,7 +152,7 @@ pub mod helpers {
 
     /// Create a JSON response from any serializable value.
     ///
-    /// Accepts any type that implements `Serialize` — structs, enums,
+    /// Accepts any type that implements `Serialize`: structs, enums,
     /// `serde_json::Value`, strings, numbers, etc.
     ///
     /// # Examples
@@ -172,7 +172,7 @@ pub mod helpers {
     ///     json("status ok")
     /// }
     ///
-    /// // With inline JSON — use the json_response! macro instead (see below)
+    /// // With inline JSON, use the json_response! macro instead (see below)
     /// ```
     #[inline]
     pub fn json<T: serde::Serialize>(data: T) -> ToxiResponse {

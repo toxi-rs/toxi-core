@@ -8,7 +8,7 @@ use tower_service::Service;
 
 
 // WebSocket upgrades are handled by route handlers via the WebSocketUpgrade extractor.
-// No default WS interception here — route handlers (agent, sandbox terminal, etc.)
+// No default WS interception here, route handlers (agent, sandbox terminal, etc.)
 // receive the OnUpgrade future from hyper's request extensions.
 
 /// HTTP protocol version for the server.
@@ -37,7 +37,7 @@ where
     }
 }
 
-/// HTTP/3 (QUIC) server module — enabled with the `http3` feature flag.
+/// HTTP/3 (QUIC) server module, enabled with the `http3` feature flag.
 #[cfg(feature = "http3")]
 pub mod http3_server;
 
@@ -54,7 +54,7 @@ use hyper_util::rt::TokioIo;
 #[cfg(feature = "http3")]
 use hyper_util::service::TowerToHyperService;
 
-mod accept;
+pub(crate) mod accept;
 #[cfg(feature = "h1")]
 mod h1;
 mod adapter;
@@ -169,9 +169,9 @@ where
 
     /// Set the HTTP version to serve.
     ///
-    /// - `HttpVersion::Http1` — HTTP/1.1 only (default)
-    /// - `HttpVersion::Http2` — HTTP/2 only (useful when behind a TLS-terminating proxy)
-    /// - `HttpVersion::Auto` — try HTTP/2 first, fall back to HTTP/1.1
+    /// - `HttpVersion::Http1`: HTTP/1.1 only (default)
+    /// - `HttpVersion::Http2`: HTTP/2 only (useful when behind a TLS-terminating proxy)
+    /// - `HttpVersion::Auto`: try HTTP/2 first, fall back to HTTP/1.1
     pub fn with_http_version(mut self, version: HttpVersion) -> Self {
         self.http_version = version;
         self

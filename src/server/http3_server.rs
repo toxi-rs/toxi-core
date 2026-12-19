@@ -1,86 +1,87 @@
 #![cfg(feature = "http3")]
 
+//! HTTP/3 over QUIC.
+//!
+//! quinn carries the transport, the `h3` crate the HTTP layer. Requests come
+//! out as ordinary `ToxiRequest`s and go through the same `Service` as the
+//! TCP paths, so a router does not know which one it is on.
+
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::Notify;
-use rustls::ServerConfig;
-use quinn::{Endpoint, ServerConfig as QuinnServerConfig};
+
+use bytes::{Buf, Bytes, BytesMut};
 use h3::server::RequestStream;
-use h3_quinn;
-use bytes::Bytes;
 use http::{Request, Response};
 use http_body_util::BodyExt;
-use crate::error::Result;
-use crate::types::{ToxiRequest, ToxiResponse};
+use quinn::{Endpoint, ServerConfig as QuinnServerConfig};
+use rustls::ServerConfig;
 use tower_service::Service;
+
+use crate::error::Result;
+use crate::types::{Body, ToxiRequest, ToxiResponse};
+
+/// Request bodies over QUIC are capped the same way the TCP paths cap them.
+const MAX_BODY: usize = 10 * 1024 * 1024;
 
 pub struct Http3Server<S> {
     service: S,
+    max_body: usize,
 }
 
 impl<S> Http3Server<S>
 where
-    S: Service<ToxiRequest, Response = ToxiResponse, Error = crate::error::Error> 
-        + Clone 
-        + Send 
-        + Sync 
+    S: Service<ToxiRequest, Response = ToxiResponse, Error = crate::error::Error>
+        + Clone
+        + Send
+        + Sync
         + 'static,
     S::Future: Send + 'static,
 {
     pub fn new(service: S) -> Self {
-        Self { service }
+        Self { service, max_body: MAX_BODY }
     }
 
-    pub async fn listen(self, addr: SocketAddr, tls_config: ServerConfig) -> Result<()> {
+    /// Refuse request bodies larger than this.
+    pub fn with_body_limit(mut self, max_bytes: usize) -> Self {
+        self.max_body = max_bytes;
+        self
+    }
+
+    pub async fn listen(self, addr: SocketAddr, mut tls_config: ServerConfig) -> Result<()> {
+        // A QUIC handshake with no ALPN is rejected by every HTTP/3 client, so
+        // set it here rather than trusting the caller to have done it.
+        if !tls_config.alpn_protocols.iter().any(|p| p == b"h3") {
+            tls_config.alpn_protocols = vec![b"h3".to_vec()];
+        }
+
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls_config))
             .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
-        let quinn_config = QuinnServerConfig::with_crypto(Arc::new(crypto));
-        
-        let endpoint = Endpoint::server(quinn_config, addr)
+        let endpoint = Endpoint::server(QuinnServerConfig::with_crypto(Arc::new(crypto)), addr)
             .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
 
-        println!("HTTP/3 server listening on https://{}", addr);
+        log::info!("Listening on https://{addr} (HTTP/3)");
 
-        let notify_shutdown = Arc::new(Notify::new());
-        let (_shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-
-        loop {
-            tokio::select! {
-                conn = endpoint.accept() => {
-                    if let Some(conn) = conn {
-                        let quic_conn = match conn.await {
-                            Ok(conn) => conn,
-                            Err(e) => {
-                                eprintln!("Connection error: {}", e);
-                                continue;
-                            }
-                        };
-
-                        let service = self.service.clone();
-                        let _notify = notify_shutdown.clone();
-                        
-                        tokio::spawn(async move {
-                            if let Err(e) = Self::handle_connection(quic_conn, service).await {
-                                eprintln!("Connection handler error: {}", e);
-                            }
-                        });
+        while let Some(incoming) = endpoint.accept().await {
+            let service = self.service.clone();
+            let max_body = self.max_body;
+            tokio::spawn(async move {
+                let conn = match incoming.await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        log::debug!("quic handshake failed: {e}");
+                        return;
                     }
+                };
+                if let Err(e) = Self::handle_connection(conn, service, max_body).await {
+                    log::debug!("h3 connection ended: {e}");
                 }
-                _ = shutdown_rx.recv() => {
-                    println!("Shutting down HTTP/3 server...");
-                    endpoint.close(0u32.into(), b"shutdown");
-                    break;
-                }
-            }
+            });
         }
 
         Ok(())
     }
 
-    async fn handle_connection(
-        quic_conn: quinn::Connection,
-        service: S,
-    ) -> Result<()> {
+    async fn handle_connection(quic_conn: quinn::Connection, service: S, max_body: usize) -> Result<()> {
         let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(quic_conn))
             .await
             .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
@@ -88,18 +89,25 @@ where
         loop {
             match h3_conn.accept().await {
                 Ok(Some(resolver)) => {
-                    let (req, stream) = match resolver.resolve_request().await {
-                        Ok(res) => res,
-                        Err(e) => {
-                            eprintln!("Error resolving request: {}", e);
-                            continue;
+                    let service = service.clone();
+                    // one task per stream. awaiting here instead served a
+                    // connection's 64 streams one at a time.
+                    tokio::spawn(async move {
+                        let (req, stream) = match resolver.resolve_request().await {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                log::debug!("h3 request header error: {e}");
+                                return;
+                            }
+                        };
+                        if let Err(e) = Self::handle_request(req, stream, service, max_body).await {
+                            log::debug!("h3 request failed: {e}");
                         }
-                    };
-                    Self::handle_request(req, stream, service.clone()).await?;
+                    });
                 }
-                Ok(None) => break, // Connection closed
+                Ok(None) => break,
                 Err(e) => {
-                    eprintln!("Error accepting request: {}", e);
+                    log::debug!("h3 accept: {e}");
                     break;
                 }
             }
@@ -112,47 +120,63 @@ where
         h3_request: Request<()>,
         mut stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
         mut service: S,
+        max_body: usize,
     ) -> Result<()> {
-        // Convert H3 request to ToxiRequest
         let (parts, _) = h3_request.into_parts();
 
-        // For simplicity, we'll create a basic request body
-        let body = crate::types::Body::empty();
-        
+        // The body used to be thrown away here and every POST saw an empty one.
+        let mut buf = BytesMut::new();
+        loop {
+            match stream.recv_data().await {
+                Ok(Some(mut chunk)) => {
+                    if buf.len() + chunk.remaining() > max_body {
+                        let _ = stream
+                            .send_response(Response::builder().status(413).body(()).unwrap())
+                            .await;
+                        return stream.finish().await.map_err(wrap);
+                    }
+                    buf.extend_from_slice(chunk.copy_to_bytes(chunk.remaining()).as_ref());
+                }
+                Ok(None) => break,
+                Err(e) => return Err(wrap(e)),
+            }
+        }
+
+        let body = if buf.is_empty() { Body::empty() } else { Body::from(buf.freeze()) };
         let toxi_req = Request::from_parts(parts, body);
 
-        // Process with the service
-        let response = service.call(toxi_req).await
-            .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
+        let response = match service.call(toxi_req).await {
+            Ok(r) => r,
+            Err(e) => ToxiResponse::from(e),
+        };
 
-        // Convert ToxiResponse to H3 response
-        let status = response.status();
-        let response_headers = response.headers().clone();
-        
-        // Use into_inner() to get the underlying hyper Response, then consume body
-        let response_body = response.into_inner().into_body().collect().await
-            .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?
-            .to_bytes();
+        let (res_parts, res_body) = response.into_inner().into_parts();
+        let collected = res_body.collect().await.map_err(wrap)?;
+        // trailers ride the same stream, after the data
+        let trailers = collected.trailers().cloned();
+        let bytes = collected.to_bytes();
 
-        let mut h3_response = Response::builder()
-            .status(status.as_u16());
+        stream
+            .send_response(Response::from_parts(res_parts, ()))
+            .await
+            .map_err(wrap)?;
 
-        *h3_response.headers_mut().unwrap() = response_headers;
+        if !bytes.is_empty() {
+            stream.send_data(bytes).await.map_err(wrap)?;
+        }
+        if let Some(t) = trailers {
+            stream.send_trailers(t).await.map_err(wrap)?;
+        }
 
-        stream.send_response(h3_response.body(()).unwrap()).await
-            .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
-
-        stream.send_data(response_body).await
-            .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
-
-        stream.finish().await
-            .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
-
-        Ok(())
+        stream.finish().await.map_err(wrap)
     }
 }
 
-// Helper function to create TLS configuration
+fn wrap<E: std::fmt::Display>(e: E) -> crate::error::Error {
+    crate::error::Error::InternalServerError(e.to_string())
+}
+
+/// A rustls config for HTTP/3: the given certificate pair, ALPN `h3`.
 pub fn create_tls_config(cert_pem: &str, key_pem: &str) -> Result<ServerConfig> {
     use rustls_pemfile::{certs, pkcs8_private_keys};
     use std::io::Cursor;
@@ -176,6 +200,6 @@ pub fn create_tls_config(cert_pem: &str, key_pem: &str) -> Result<ServerConfig> 
         .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
 
     config.alpn_protocols = vec![b"h3".to_vec()];
-    
+
     Ok(config)
 }

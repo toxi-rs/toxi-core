@@ -1,7 +1,7 @@
 //! HTTPS and HTTP/2 support for Toxi
 
 use std::net::SocketAddr;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use hyper::server::conn::{http1, http2};
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
@@ -41,6 +41,19 @@ impl TlsConfig {
     /// When `enable_alpn` is true, the server advertises both `h2` and `http/1.1`
     /// so clients (and proxies) can negotiate HTTP/2 via TLS ALPN.
     pub fn load_config_with_alpn(&self, enable_alpn: bool) -> Result<ServerConfig> {
+        self.load_config_for_protocols(if enable_alpn {
+            &[b"h2", b"http/1.1"]
+        } else {
+            &[]
+        })
+    }
+
+    /// Load certificates and advertise exactly these ALPN protocols.
+    ///
+    /// A listener that speaks one version must advertise that one and not the
+    /// other. Advertising nothing is worse still: an h2 client refuses the
+    /// handshake outright.
+    pub fn load_config_for_protocols(&self, protocols: &[&[u8]]) -> Result<ServerConfig> {
         // rustls 0.23 selects no crypto provider by default; without an
         // explicit install every TLS handshake panics at runtime. One is
         // installed here so every TLS user is covered. The call is idempotent
@@ -74,9 +87,7 @@ impl TlsConfig {
             .with_single_cert(certs, key)
             .map_err(|e| Error::InternalServerError(e.to_string()))?;
 
-        if enable_alpn {
-            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        }
+        config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
 
         Ok(config)
     }
@@ -113,6 +124,7 @@ pub struct SecureServer<S> {
     service: S,
     tls_config: Option<TlsConfig>,
     http_version: HttpVersion,
+    workers: Option<usize>,
 }
 
 impl<S> SecureServer<S>
@@ -128,6 +140,7 @@ where
             service,
             tls_config: None,
             http_version: HttpVersion::Auto,
+            workers: None,
         }
     }
     
@@ -142,11 +155,32 @@ where
         self.http_version = version;
         self
     }
-    
+
+    /// How many accept loops to run, one per core by default.
+    ///
+    /// Each worker owns a listener of its own over SO_REUSEPORT with a
+    /// single-threaded runtime behind it, so the kernel spreads incoming
+    /// connections and a connection is handshaken and served on the core
+    /// that accepted it. This is what the cleartext
+    /// [`Server`](crate::server::Server) already does. A single accept loop
+    /// cannot keep much more than one core busy once TLS handshakes are in
+    /// the path, however many cores the runtime behind it has.
+    pub fn with_workers(mut self, count: usize) -> Self {
+        self.workers = Some(count.max(1));
+        self
+    }
+
     /// Start the server
     pub async fn listen(self, addr: SocketAddr) -> Result<()> {
         if let Some(tls_config) = self.tls_config {
-            Self::listen_https(addr, self.service, tls_config, self.http_version).await
+            Self::listen_https(
+                addr,
+                self.service,
+                tls_config,
+                self.http_version,
+                self.workers,
+            )
+            .await
         } else {
             Self::listen_http(addr, self.service).await
         }
@@ -183,76 +217,201 @@ where
     /// `h2` and `http/1.1` via ALPN. The client (or reverse proxy) picks the
     /// highest mutually-supported version. The server then dispatches to the
     /// matching hyper connection builder.
-    async fn listen_https(addr: SocketAddr, service: S, tls_config: TlsConfig, http_version: HttpVersion) -> Result<()> {
-        let enable_alpn = matches!(http_version, HttpVersion::Auto);
-        let server_config = tls_config.load_config_with_alpn(enable_alpn)?;
+    async fn listen_https(
+        addr: SocketAddr,
+        service: S,
+        tls_config: TlsConfig,
+        http_version: HttpVersion,
+        workers: Option<usize>,
+    ) -> Result<()> {
+        let alpn: &[&[u8]] = match http_version {
+            HttpVersion::Http1 => &[b"http/1.1"],
+            HttpVersion::Http2 => &[b"h2"],
+            HttpVersion::Auto => &[b"h2", b"http/1.1"],
+        };
+        let server_config = tls_config.load_config_for_protocols(alpn)?;
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
-        let listener = TcpListener::bind(addr).await?;
         let version_str = match http_version {
             HttpVersion::Http1 => "HTTP/1.1",
             HttpVersion::Http2 => "HTTP/2",
             HttpVersion::Auto => "HTTP/1.1 + HTTP/2 (ALPN)",
         };
-        println!("Listening on https://{} ({})", addr, version_str);
 
-        loop {
-            let (stream, _) = listener.accept().await?;
+        let count = workers
+            .unwrap_or_else(crate::server::accept::default_workers)
+            .max(1);
+
+        if count == 1 {
+            println!("Listening on https://{} ({})", addr, version_str);
+            let listener = crate::server::accept::bind(addr, false)?;
+            return tls_accept_loop(listener, acceptor, service, http_version).await;
+        }
+
+        println!(
+            "Listening on https://{} ({}, {} workers)",
+            addr, version_str, count
+        );
+
+        // Bind the first listener on this thread, so a bad address or a port
+        // already taken fails here, where the error can still be returned,
+        // rather than inside a worker thread.
+        let mut first = Some(crate::server::accept::bind(addr, true)?);
+
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<Result<()>>(count);
+
+        for index in 0..count {
             let acceptor = acceptor.clone();
             let service = service.clone();
+            let done = done_tx.clone();
+            let listener = first.take().map(|l| l.into_std()).transpose()?;
 
-            tokio::task::spawn(async move {
-                match acceptor.accept(stream).await {
-                    Ok(tls_stream) => {
-                        // Extract ALPN protocol before moving tls_stream into TokioIo
-                        let negotiated = if matches!(http_version, HttpVersion::Auto) {
-                            match tls_stream.get_ref().1.alpn_protocol() {
-                                Some(b"h2") => HttpVersion::Http2,
-                                _ => HttpVersion::Http1,
-                            }
-                        } else {
-                            http_version
-                        };
-
-                        let io = TokioIo::new(tls_stream);
-                        let service = BodyAdapter::new(service);
-                        let hyper_service = TowerToHyperService::new(service);
-
-                        let result = match negotiated {
-                            HttpVersion::Http1 => {
-                                http1::Builder::new()
-                                    .serve_connection(io, hyper_service)
-                                    .with_upgrades()
-                                    .await
-                            }
-                            HttpVersion::Http2 => {
-                                http2::Builder::new(TokioExecutor)
-                                    .serve_connection(io, hyper_service)
-                                    .await
-                            }
-                            HttpVersion::Auto => unreachable!(),
-                        };
-
-                        if let Err(err) = result {
-                            let err_msg = err.to_string();
-                            if err_msg.contains("invalid HTTP method")
-                                || err_msg.contains("invalid HTTP version")
-                            {
-                                eprintln!(
-                                    "TLS connection error: protocol mismatch — the client or proxy \
-                                     sent incompatible traffic. Original error: {}",
-                                    err
-                                );
-                            } else {
-                                eprintln!("TLS connection error: {}", err);
-                            }
+            std::thread::Builder::new()
+                .name(format!("toxi-tls-{index}"))
+                .spawn(move || {
+                    let runtime = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(runtime) => runtime,
+                        Err(e) => {
+                            let _ = done.blocking_send(Err(Error::InternalServerError(format!(
+                                "tls worker runtime: {e}"
+                            ))));
+                            return;
                         }
-                    }
-                    Err(err) => {
-                        eprintln!("TLS accept error: {:?}", err);
-                    }
+                    };
+
+                    let outcome = runtime.block_on(async move {
+                        let listener = match listener {
+                            Some(std_listener) => {
+                                std_listener.set_nonblocking(true)?;
+                                TcpListener::from_std(std_listener)?
+                            }
+                            None => crate::server::accept::bind(addr, true)?,
+                        };
+                        tls_accept_loop(listener, acceptor, service, http_version).await
+                    });
+                    let _ = done.blocking_send(outcome);
+                })
+                .map_err(|e| Error::InternalServerError(format!("tls worker thread: {e}")))?;
+        }
+        drop(done_tx);
+
+        let mut first_error = None;
+        while let Some(outcome) = done_rx.recv().await {
+            if let Err(e) = outcome {
+                if first_error.is_none() {
+                    first_error = Some(e);
                 }
-            });
+            }
+        }
+
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Accept TLS connections on one listener until told to stop.
+async fn tls_accept_loop<S>(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    service: S,
+    http_version: HttpVersion,
+) -> Result<()>
+where
+    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+{
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // Returning here would drop this worker along with every
+                // connection on it. EMFILE and ENFILE are the ones that
+                // matter, they arrive when the server is busiest, and they
+                // clear as in-flight connections hand their descriptors back.
+                let out_of_descriptors =
+                    matches!(e.raw_os_error(), Some(code) if code == 24 || code == 23);
+                if out_of_descriptors {
+                    eprintln!("TLS accept: out of file descriptors, pausing 100ms ({})", e);
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                } else {
+                    eprintln!("TLS accept failed: {}", e);
+                }
+                continue;
+            }
+        };
+
+        // Nagle off, for the same reason the cleartext path turns it off:
+        // small responses otherwise stall behind delayed ACKs.
+        let _ = stream.set_nodelay(true);
+
+        let acceptor = acceptor.clone();
+        let service = service.clone();
+        tokio::task::spawn(serve_tls_connection(stream, acceptor, service, http_version));
+    }
+}
+
+/// Handshake one connection and serve it on whichever version ALPN picked.
+async fn serve_tls_connection<S>(
+    stream: TcpStream,
+    acceptor: TlsAcceptor,
+    service: S,
+    http_version: HttpVersion,
+) where
+    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+{
+    let tls_stream = match acceptor.accept(stream).await {
+        Ok(tls_stream) => tls_stream,
+        Err(err) => {
+            eprintln!("TLS accept error: {:?}", err);
+            return;
+        }
+    };
+
+    // Read the negotiated protocol before the stream moves into TokioIo.
+    let negotiated = if matches!(http_version, HttpVersion::Auto) {
+        match tls_stream.get_ref().1.alpn_protocol() {
+            Some(b"h2") => HttpVersion::Http2,
+            _ => HttpVersion::Http1,
+        }
+    } else {
+        http_version
+    };
+
+    let io = TokioIo::new(tls_stream);
+    let service = BodyAdapter::new(service);
+    let hyper_service = TowerToHyperService::new(service);
+
+    let result = match negotiated {
+        HttpVersion::Http1 => {
+            http1::Builder::new()
+                .serve_connection(io, hyper_service)
+                .with_upgrades()
+                .await
+        }
+        HttpVersion::Http2 => {
+            http2::Builder::new(TokioExecutor)
+                .serve_connection(io, hyper_service)
+                .await
+        }
+        HttpVersion::Auto => unreachable!(),
+    };
+
+    if let Err(err) = result {
+        let err_msg = err.to_string();
+        if err_msg.contains("invalid HTTP method") || err_msg.contains("invalid HTTP version") {
+            eprintln!(
+                "TLS connection error: protocol mismatch. The client or proxy \
+                 sent incompatible traffic. Original error: {}",
+                err
+            );
+        } else {
+            eprintln!("TLS connection error: {}", err);
         }
     }
 }

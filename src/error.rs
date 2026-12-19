@@ -100,7 +100,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
     /// Create a new `InternalServerError` while preserving the original source error.
     ///
-    /// This is the recommended way to wrap external errors in handler code — the
+    /// This is the recommended way to wrap external errors in handler code, the
     /// original error's type, source chain, and backtrace are retained for debugging
     /// while the `Display` message is still user-facing.
     ///

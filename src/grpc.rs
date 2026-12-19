@@ -1,0 +1,237 @@
+//! Unary gRPC over Toxi's HTTP/2.
+//!
+//! gRPC is HTTP/2 POST with a length-prefixed protobuf body and the call
+//! status carried in trailers. Toxi already serves h2c and h2-over-TLS, so
+//! this module only adds the framing and the trailer half.
+//!
+//! ```rust,ignore
+//! router.post("/benchmark.BenchmarkService/GetSum", grpc::unary(|r: SumRequest| async move {
+//!     Ok(SumReply { result: r.a + r.b })
+//! }));
+//! ```
+
+use bytes::{Bytes, BytesMut, BufMut};
+use http::{HeaderMap, HeaderValue};
+use http_body_util::{BodyExt, StreamBody};
+
+use crate::error::{Error, Result};
+use crate::types::{Body, ToxiRequest, ToxiResponse};
+
+/// gRPC status codes, the ones a server actually returns.
+pub mod code {
+    pub const OK: u16 = 0;
+    pub const INVALID_ARGUMENT: u16 = 3;
+    pub const NOT_FOUND: u16 = 5;
+    pub const UNIMPLEMENTED: u16 = 12;
+    pub const INTERNAL: u16 = 13;
+    pub const UNAVAILABLE: u16 = 14;
+}
+
+const CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/grpc");
+
+/// Max length a single length-prefixed message may declare. gRPC's own
+/// default receive limit.
+pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+
+/// Pull one length-prefixed message out of a unary request body.
+///
+/// Wire format is a 1-byte compression flag, a 4-byte big-endian length and
+/// then the protobuf. A set compression flag is refused: nothing here
+/// negotiates an encoding, so honouring it would mean handing the decoder
+/// compressed bytes.
+pub async fn decode<T: prost::Message + Default>(req: ToxiRequest) -> Result<T> {
+    let body = req.into_body();
+    let buf = body
+        .collect()
+        .await
+        .map_err(|e| Error::BadRequest(format!("grpc: body: {e}")))?
+        .to_bytes();
+
+    decode_frame(&buf)
+}
+
+/// The framing half of [`decode`], split out so it can be tested without a
+/// live body.
+pub fn decode_frame<T: prost::Message + Default>(buf: &[u8]) -> Result<T> {
+    if buf.len() < 5 {
+        return Err(Error::BadRequest(format!(
+            "grpc: frame is {} bytes, needs at least 5",
+            buf.len()
+        )));
+    }
+    if buf[0] != 0 {
+        return Err(Error::BadRequest(
+            "grpc: compressed frame, no encoding negotiated".into(),
+        ));
+    }
+
+    let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+    if len > MAX_MESSAGE {
+        return Err(Error::BadRequest(format!("grpc: message of {len} bytes over limit")));
+    }
+    let msg = &buf[5..];
+    if msg.len() < len {
+        return Err(Error::BadRequest(format!(
+            "grpc: declared {len} bytes, got {}",
+            msg.len()
+        )));
+    }
+
+    T::decode(&msg[..len]).map_err(|e| Error::BadRequest(format!("grpc: decode: {e}")))
+}
+
+/// Length-prefix an encoded message.
+pub fn encode_frame<T: prost::Message>(msg: &T) -> Bytes {
+    let len = msg.encoded_len();
+    let mut buf = BytesMut::with_capacity(len + 5);
+    buf.put_u8(0);
+    buf.put_u32(len as u32);
+    // encode cannot fail into a BytesMut with the capacity reserved
+    msg.encode(&mut buf).expect("grpc: encode into reserved buffer");
+    buf.freeze()
+}
+
+/// A successful unary reply: one message, then `grpc-status: 0` in trailers.
+pub fn reply<T: prost::Message>(msg: &T) -> ToxiResponse {
+    frame_response(encode_frame(msg), code::OK, None)
+}
+
+/// A call that failed. gRPC puts the status in trailers even when there is
+/// no message, so this still answers HTTP 200.
+pub fn status(code: u16, message: &str) -> ToxiResponse {
+    frame_response(Bytes::new(), code, Some(message))
+}
+
+fn frame_response(payload: Bytes, code: u16, message: Option<&str>) -> ToxiResponse {
+    let mut trailers = HeaderMap::new();
+    trailers.insert(
+        "grpc-status",
+        HeaderValue::from_str(&code.to_string()).unwrap_or(HeaderValue::from_static("13")),
+    );
+    if let Some(m) = message {
+        if let Ok(v) = HeaderValue::from_str(&percent_escape(m)) {
+            trailers.insert("grpc-message", v);
+        }
+    }
+
+    let frames = futures_util::stream::iter(vec![
+        Ok::<_, hyper::Error>(http_body::Frame::data(payload)),
+        Ok(http_body::Frame::trailers(trailers)),
+    ]);
+
+    let res = http::Response::builder()
+        .status(http::StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, CONTENT_TYPE)
+        .header("grpc-encoding", "identity")
+        .header("grpc-accept-encoding", "identity")
+        .body(Body::new(StreamBody::new(frames)))
+        .expect("grpc: static response parts are valid");
+
+    ToxiResponse::new(res)
+}
+
+// grpc-message is percent-encoded ASCII on the wire. Anything outside the
+// printable range, and the percent itself, has to go.
+fn percent_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b >= 0x20 && b <= 0x7e && b != b'%' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Turn an async `fn(Req) -> Result<Res>` into something `router.post` takes.
+///
+/// The handler only ever sees decoded messages. Framing, trailers and the
+/// `content-type` check stay here.
+pub fn unary<Req, Res, F, Fut>(f: F) -> impl Fn(ToxiRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToxiResponse>> + Send>>
+    + Clone
+    + Send
+    + Sync
+    + 'static
+where
+    Req: prost::Message + Default + 'static,
+    Res: prost::Message + 'static,
+    F: Fn(Req) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Res>> + Send + 'static,
+{
+    move |req: ToxiRequest| {
+        let f = f.clone();
+        Box::pin(async move {
+            if !is_grpc(&req) {
+                // what a browser gets when it GETs a gRPC path
+                return Ok(unsupported_media_type());
+            }
+            match decode::<Req>(req).await {
+                Ok(msg) => match f(msg).await {
+                    Ok(out) => Ok(reply(&out)),
+                    Err(e) => Ok(status(code::INTERNAL, &e.to_string())),
+                },
+                Err(e) => Ok(status(code::INVALID_ARGUMENT, &e.to_string())),
+            }
+        })
+    }
+}
+
+fn is_grpc(req: &ToxiRequest) -> bool {
+    req.headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.starts_with("application/grpc"))
+        .unwrap_or(false)
+}
+
+fn unsupported_media_type() -> ToxiResponse {
+    let res = http::Response::builder()
+        .status(http::StatusCode::UNSUPPORTED_MEDIA_TYPE)
+        .body(Body::empty())
+        .expect("static parts are valid");
+    ToxiResponse::new(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Sum {
+        #[prost(int32, tag = "1")]
+        a: i32,
+        #[prost(int32, tag = "2")]
+        b: i32,
+    }
+
+    #[test]
+    fn roundtrip() {
+        let framed = encode_frame(&Sum { a: 7, b: 9 });
+        assert_eq!(framed[0], 0);
+        let back: Sum = decode_frame(&framed).unwrap();
+        assert_eq!(back, Sum { a: 7, b: 9 });
+    }
+
+    #[test]
+    fn rejects_compressed_and_short() {
+        let mut framed = encode_frame(&Sum { a: 1, b: 2 }).to_vec();
+        framed[0] = 1;
+        assert!(decode_frame::<Sum>(&framed).is_err());
+        assert!(decode_frame::<Sum>(&[0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn rejects_short_payload() {
+        // declares 40 bytes, carries 4
+        let buf = [0u8, 0, 0, 0, 40, 8, 1, 16, 2];
+        assert!(decode_frame::<Sum>(&buf).is_err());
+    }
+
+    #[test]
+    fn escapes_message() {
+        assert_eq!(percent_escape("a b"), "a b");
+        assert_eq!(percent_escape("a\nb"), "a%0Ab");
+        assert_eq!(percent_escape("100%"), "100%25");
+    }
+}

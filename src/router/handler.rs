@@ -121,7 +121,7 @@ where
 /// ```
 #[macro_export]
 macro_rules! impl_handler_for_fn {
-    // impl_handler_for_fn!(T1, T2, T3) — user-supplied type idents
+    // impl_handler_for_fn!(T1, T2, T3): user-supplied type idents
     ($($T:ident),+) => {
         #[allow(non_snake_case)]
         impl<F, Fut, $($T,)*> Handler<($($T,)*)> for F
