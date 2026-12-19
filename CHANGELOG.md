@@ -24,9 +24,13 @@ which remains the full documentation hub.
 
 ### Added
 
+- Handlers can return an error Toxi has never heard of. A handler may now return `Response`, or `Result<Response, E>` for any `E: Into<Error>`. The old `Result<Response>` is the same thing, because `Error: Into<Error>`. `IntoHandlerResult` is the trait behind it, and it is public so a type can opt in.
+- `AnyError` and `AnyResult<T>`. Every `std::error::Error + Send + Sync + 'static` converts into `AnyError`, so a handler returning `AnyResult<Response>` can `?` on sqlx, diesel, sea-orm, rbatis or something written this morning, with no `From` impl anywhere. It answers 500. A Toxi `Error` put through it keeps its own status, so `Err(Error::NotFound(..))?` inside such a handler is still a 404.
+- `Error::with_status(status, err)`, which wraps any error and picks the status it answers with, keeping the source. The new `Error::Foreign` variant holds it. `Error::internal` is unchanged and still means 500.
 - `Server::max_connections`, a per-worker cap, unset by default.
 - `Server::with_body_idle_timeout`, 30 seconds by default, for HTTP/1.1 request bodies.
 - A `grpc` feature, off by default: `grpc::unary` wraps an async `fn(Req) -> Result<Res>` into a handler `router.post` takes, and `decode`, `reply`, `status`, `encode_frame` and `decode_frame` are there for a handler that wants the framing itself. Length-prefixed messages, `grpc-status` in trailers, a 4 MiB receive cap (`grpc::MAX_MESSAGE`) and a `content-type` check, over the existing h2 and h2c paths. It pulls in `prost` and nothing else, so a unary service no longer means taking tonic and a second HTTP stack.
+- A `ws` feature, off by default: `WebSocketUpgrade::on_upgrade_socket` hands the handler a `ws::WebSocket` whose `recv` returns frames the last read already decoded before it writes anything, and flushes queued replies only when it is about to block on the socket, so a handler written one message at a time answers a pipelined client one wakeup at a time. Measured on 16 cores with 4,096 connections: 2.06M frames/s at 16 frames in flight before, 13.3M after, batch latency 31.9ms before and 4.9ms after, and 1.25M either way at one frame in flight.
 - `Http3Server::with_body_limit`, matching the cap the TCP paths already took.
 - `SecureServer::with_workers`, how many TLS accept loops to run. One per core by default.
 - `SecureServer::with_body_limit`, 10 MB by default, matching `Server`. A TLS listener had no body limit at all before.
@@ -39,6 +43,8 @@ with quinn's transport parameters left at their defaults.
 
 ### Changed
 
+- **Breaking:** `Result<T>` is now `Result<T, E = Error>`. `Result<Response>` reads as before. The second parameter is there because the prelude pulls this alias into scope and it used to shadow `std::result::Result` for anything in the same module, including third-party derive macros. sea-orm's `DeriveEntityModel` did not compile in a module with `use toxi::prelude::*`.
+- **Breaking:** a handler written as a closure or async block with no declared return type and a bare `Ok(..)` no longer infers its error type, because the output is generic now. `|| async { Ok(Response::text("hi")) }` becomes `|| async { Response::text("hi") }`, which is what it meant.
 - **Breaking:** refused with 400 on HTTP/1.1: `CONNECT`, `TRACE` with a body, `*` as a target for anything but `OPTIONS`, a chunk size with a leading `+` or whitespace, an over-long chunk extension, trailers past 8 KiB.
 - An oversized `Content-Length` gets 413 before `100 Continue` is sent.
 - HTTP/2 windows are set rather than left at hyper's defaults: 256 KiB per stream, 1 MiB per connection, with a timer and a 30 second keepalive, on all three h2 paths. The two cleartext ones go through `tune_h2()`; the TLS one sets the same values inline, because `src/tls.rs` has its own `TokioExecutor` type and cannot call `tune_h2()`, so the two have to be kept in step by hand.

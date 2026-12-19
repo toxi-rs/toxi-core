@@ -1,0 +1,146 @@
+//! The `ws` feature's socket API: batching has to be invisible to a handler
+//! written one message at a time, and must never leave a reply unwritten
+//! while the server waits for the next one.
+#![cfg(feature = "ws")]
+
+use std::net::SocketAddr;
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite::Message;
+
+fn echo_router() -> toxi_core::router::Router {
+    use toxi_core::extract::WebSocketUpgrade;
+    use toxi_core::router::Router;
+
+    let mut router = Router::new();
+    router.get("/echo", |ws: WebSocketUpgrade| async move {
+        Ok(ws.on_upgrade_socket(|mut socket, _extensions| async move {
+            while let Some(Ok(msg)) = socket.recv().await {
+                if msg.is_close() {
+                    break;
+                }
+                if (msg.is_text() || msg.is_binary()) && socket.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        }))
+    });
+    router
+}
+
+async fn serve(service: toxi_core::router::Router) -> (SocketAddr, oneshot::Sender<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, _) = accepted.unwrap();
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let adapter = toxi_core::server::BodyAdapter::new(service.clone());
+                    tokio::spawn(async move {
+                        let svc = hyper_util::service::TowerToHyperService::new(adapter);
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .with_upgrades()
+                            .await;
+                    });
+                }
+                _ = &mut rx => break,
+            }
+        }
+    });
+
+    (addr, tx)
+}
+
+/// 32 frames in one write, 32 back. A handler that never flushes by hand must
+/// still answer a client waiting on the whole batch, or this hangs.
+#[tokio::test]
+async fn pipelined_batch_is_answered() {
+    let (addr, _shutdown) = serve(echo_router()).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/echo"))
+        .await
+        .expect("connect");
+
+    const N: usize = 32;
+    for i in 0..N {
+        ws.feed(Message::Text(format!("m{i}").into())).await.unwrap();
+    }
+    ws.flush().await.unwrap();
+
+    let read = async {
+        for i in 0..N {
+            let got = ws.next().await.expect("no reply").expect("reply");
+            assert_eq!(got.to_string(), format!("m{i}"));
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .expect("batch unanswered: the server waited on a read with replies unwritten");
+}
+
+/// One at a time, with nothing else sent to push the reply out.
+#[tokio::test]
+async fn single_message_is_flushed() {
+    let (addr, _shutdown) = serve(echo_router()).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/echo"))
+        .await
+        .expect("connect");
+
+    for i in 0..4 {
+        ws.send(Message::Text(format!("one{i}").into())).await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("reply never arrived, so it was left unflushed")
+            .expect("no reply")
+            .expect("reply");
+        assert_eq!(got.to_string(), format!("one{i}"));
+    }
+}
+
+/// A slow trickle: a gap between messages must not hold a reply back.
+#[tokio::test]
+async fn reply_arrives_before_the_next_message() {
+    let (addr, _shutdown) = serve(echo_router()).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/echo"))
+        .await
+        .expect("connect");
+
+    for i in 0..3 {
+        ws.send(Message::Binary(vec![i as u8; 64].into())).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("reply held back across an idle gap")
+            .expect("no reply")
+            .expect("reply");
+        assert_eq!(got.into_data().len(), 64);
+    }
+}
+
+/// Close still works, and the server does not answer with anything else.
+#[tokio::test]
+async fn close_is_answered() {
+    let (addr, _shutdown) = serve(echo_router()).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/echo"))
+        .await
+        .expect("connect");
+
+    ws.send(Message::Text("bye".into())).await.unwrap();
+    let echoed = ws.next().await.expect("no echo").expect("echo");
+    assert_eq!(echoed.to_string(), "bye");
+
+    ws.close(None).await.unwrap();
+    let last = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+        .await
+        .expect("no answer to close");
+    match last {
+        None => {}
+        Some(Ok(msg)) => assert!(msg.is_close(), "unexpected frame after close: {msg:?}"),
+        Some(Err(_)) => {}
+    }
+}

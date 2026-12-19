@@ -17,13 +17,22 @@ use tokio_tungstenite::WebSocketStream;
 pub use tokio_tungstenite::tungstenite::protocol::{Message, Role, WebSocketConfig};
 pub use tokio_tungstenite::tungstenite::Error as WsError;
 
+/// Consecutive empty probes before we stop asking.
+const PROBE_MISSES: u8 = 4;
+/// Messages served without probing before we ask again.
+const PROBE_AGAIN_AFTER: u16 = 64;
+
 /// A WebSocket connection, reading and writing frames.
 pub struct WebSocket<S> {
     inner: WebSocketStream<S>,
     unflushed: bool,
+    // A probe costs a read that finds nothing when the peer sends one message
+    // at a time, so a client that never pipelines stops being asked.
+    misses: u8,
+    since_probe: u16,
 }
 
-/// What [`WebSocketUpgrade::on_upgrade_socket`] hands a handler.
+/// What [`crate::extract::WebSocketUpgrade::on_upgrade_socket`] hands a handler.
 pub type UpgradedSocket = WebSocket<TokioIo<hyper::upgrade::Upgraded>>;
 
 impl<S> WebSocket<S>
@@ -35,26 +44,49 @@ where
         Self {
             inner: WebSocketStream::from_raw_socket(io, role, config).await,
             unflushed: false,
+            misses: 0,
+            since_probe: 0,
         }
     }
 
     /// The next message, or `None` once the connection is done.
     pub async fn recv(&mut self) -> Option<Result<Message, WsError>> {
-        // Whatever the last read decoded is handed over first, with no write
-        // in between: that is what lets one wakeup answer a batch of frames.
-        if let Poll::Ready(next) = poll_fn(|cx| Poll::Ready(self.inner.poll_next_unpin(cx))).await {
-            return next;
+        if self.unflushed && self.worth_probing() {
+            // Whatever the last read decoded is handed over first, with no
+            // write in between: that is what lets one wakeup answer a batch.
+            let probed = poll_fn(|cx| Poll::Ready(self.inner.poll_next_unpin(cx))).await;
+            if let Poll::Ready(next) = probed {
+                self.misses = 0;
+                return next;
+            }
+            self.misses = self.misses.saturating_add(1);
         }
-        // Nothing decoded, so this call is about to block. Queued replies go
-        // out first; blocking on a read with unwritten bytes in hand is how
-        // both ends end up waiting for each other.
         if self.unflushed {
+            // About to block. Queued replies go out first; waiting on a read
+            // with unwritten bytes in hand is how both ends end up waiting
+            // for each other.
             self.unflushed = false;
             if let Err(e) = self.inner.flush().await {
                 return Some(Err(e));
             }
         }
         self.inner.next().await
+    }
+
+    fn worth_probing(&mut self) -> bool {
+        if self.misses < PROBE_MISSES {
+            self.since_probe = 0;
+            return true;
+        }
+        // Still ask now and then: a connection that starts pipelining
+        // halfway through should get the batching too.
+        self.since_probe += 1;
+        if self.since_probe >= PROBE_AGAIN_AFTER {
+            self.since_probe = 0;
+            self.misses = PROBE_MISSES - 1;
+            return true;
+        }
+        false
     }
 
     /// Queue a message. It leaves with the next flush, which [`Self::recv`]
