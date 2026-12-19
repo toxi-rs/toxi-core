@@ -125,6 +125,7 @@ pub struct SecureServer<S> {
     tls_config: Option<TlsConfig>,
     http_version: HttpVersion,
     workers: Option<usize>,
+    max_body_size: usize,
 }
 
 impl<S> SecureServer<S>
@@ -141,6 +142,7 @@ where
             tls_config: None,
             http_version: HttpVersion::Auto,
             workers: None,
+            max_body_size: 10 * 1024 * 1024,
         }
     }
     
@@ -170,6 +172,12 @@ where
         self
     }
 
+    /// Largest request body accepted, 10 MB by default.
+    pub fn with_body_limit(mut self, max_bytes: usize) -> Self {
+        self.max_body_size = max_bytes;
+        self
+    }
+
     /// Start the server
     pub async fn listen(self, addr: SocketAddr) -> Result<()> {
         if let Some(tls_config) = self.tls_config {
@@ -179,28 +187,42 @@ where
                 tls_config,
                 self.http_version,
                 self.workers,
+                self.max_body_size,
             )
             .await
         } else {
-            Self::listen_http(addr, self.service).await
+            Self::listen_http(addr, self.service, self.max_body_size).await
         }
     }
     
     /// Listen on HTTP
-    async fn listen_http(addr: SocketAddr, service: S) -> Result<()> {
+    async fn listen_http(addr: SocketAddr, service: S, max_body_size: usize) -> Result<()> {
         let listener = TcpListener::bind(addr).await?;
         println!("Listening on http://{}", addr);
 
         loop {
-            let (stream, _) = listener.accept().await?;
+            let (stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    // out of descriptors is temporary, so back off rather
+                    // than end the loop and drop every live connection
+                    eprintln!("accept error: {err}");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let _ = stream.set_nodelay(true);
             let io = TokioIo::new(stream);
             let service = service.clone();
 
             tokio::task::spawn(async move {
-                let service = BodyAdapter::new(service);
+                let service = BodyAdapter::new(service).with_body_limit(max_body_size);
                 let hyper_service = TowerToHyperService::new(service);
-                
+
                 if let Err(err) = http1::Builder::new()
+                    .max_buf_size(32 * 1024)
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(std::time::Duration::from_secs(75))
                     .serve_connection(io, hyper_service)
                     .with_upgrades()
                     .await
@@ -223,6 +245,7 @@ where
         tls_config: TlsConfig,
         http_version: HttpVersion,
         workers: Option<usize>,
+        max_body_size: usize,
     ) -> Result<()> {
         let alpn: &[&[u8]] = match http_version {
             HttpVersion::Http1 => &[b"http/1.1"],
@@ -245,7 +268,7 @@ where
         if count == 1 {
             println!("Listening on https://{} ({})", addr, version_str);
             let listener = crate::server::accept::bind(addr, false)?;
-            return tls_accept_loop(listener, acceptor, service, http_version).await;
+            return tls_accept_loop(listener, acceptor, service, http_version, max_body_size).await;
         }
 
         println!(
@@ -290,7 +313,7 @@ where
                             }
                             None => crate::server::accept::bind(addr, true)?,
                         };
-                        tls_accept_loop(listener, acceptor, service, http_version).await
+                        tls_accept_loop(listener, acceptor, service, http_version, max_body_size).await
                     });
                     let _ = done.blocking_send(outcome);
                 })
@@ -320,6 +343,7 @@ async fn tls_accept_loop<S>(
     acceptor: TlsAcceptor,
     service: S,
     http_version: HttpVersion,
+    max_body_size: usize,
 ) -> Result<()>
 where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
@@ -351,7 +375,13 @@ where
 
         let acceptor = acceptor.clone();
         let service = service.clone();
-        tokio::task::spawn(serve_tls_connection(stream, acceptor, service, http_version));
+        tokio::task::spawn(serve_tls_connection(
+            stream,
+            acceptor,
+            service,
+            http_version,
+            max_body_size,
+        ));
     }
 }
 
@@ -361,6 +391,7 @@ async fn serve_tls_connection<S>(
     acceptor: TlsAcceptor,
     service: S,
     http_version: HttpVersion,
+    max_body_size: usize,
 ) where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
     S::Future: Send + 'static,
@@ -384,18 +415,27 @@ async fn serve_tls_connection<S>(
     };
 
     let io = TokioIo::new(tls_stream);
-    let service = BodyAdapter::new(service);
+    let service = BodyAdapter::new(service).with_body_limit(max_body_size);
     let hyper_service = TowerToHyperService::new(service);
 
     let result = match negotiated {
         HttpVersion::Http1 => {
             http1::Builder::new()
+                .max_buf_size(32 * 1024)
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(std::time::Duration::from_secs(75))
                 .serve_connection(io, hyper_service)
                 .with_upgrades()
                 .await
         }
         HttpVersion::Http2 => {
-            http2::Builder::new(TokioExecutor)
+            let mut builder = http2::Builder::new(TokioExecutor);
+            builder
+                .initial_stream_window_size(256 * 1024)
+                .initial_connection_window_size(1024 * 1024)
+                .timer(hyper_util::rt::TokioTimer::new())
+                .keep_alive_interval(std::time::Duration::from_secs(30))
+                .keep_alive_timeout(std::time::Duration::from_secs(20))
                 .serve_connection(io, hyper_service)
                 .await
         }

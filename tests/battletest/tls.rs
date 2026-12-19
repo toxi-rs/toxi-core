@@ -45,30 +45,12 @@ async fn serve_tls(version: HttpVersion) -> std::net::SocketAddr {
     addr
 }
 
-/// Offer `alpn` and report what the server picked.
+/// Offer `alpn` and report what the server picked. Panics on a refused
+/// handshake: use `try_negotiate` where a refusal is a valid outcome.
 async fn negotiate(addr: std::net::SocketAddr, alpn: &[&str]) -> Option<String> {
-    let mut roots = RootCertStore::empty();
-    let pem = std::fs::read(certs_dir().join("ca.pem")).unwrap();
-    for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
-        roots.add(cert.unwrap()).unwrap();
-    }
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
-
-    let connector = TlsConnector::from(Arc::new(config));
-    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let name = ServerName::try_from("localhost").unwrap();
-    let stream = tokio::time::timeout(Duration::from_secs(5), connector.connect(name, tcp))
+    try_negotiate(addr, alpn)
         .await
-        .expect("TLS handshake timed out")
-        .expect("TLS handshake failed");
-    stream
-        .get_ref()
-        .1
-        .alpn_protocol()
-        .map(|p| String::from_utf8_lossy(p).to_string())
+        .unwrap_or_else(|e| panic!("TLS handshake failed: {e}"))
 }
 
 /// Like `negotiate`, but lets the caller see a refused handshake.
