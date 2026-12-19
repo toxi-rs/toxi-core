@@ -17,7 +17,7 @@ mod handler;
 mod tree;
 
 pub use cors::CorsConfig;
-pub use handler::{handler_fn, Endpoint, EndpointService, Handler, IntoHandler};
+pub use handler::{handler_fn, Endpoint, EndpointService, Handler, IntoHandler, IntoHandlerResult};
 pub(crate) use handler::HandlerService;
 
 use tree::{Lookup, Tree};

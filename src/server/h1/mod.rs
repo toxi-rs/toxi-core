@@ -65,9 +65,9 @@ pub(crate) async fn serve<S>(
 where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error>,
 {
-    // Do not make this lazy. read_buf returns Ok(0) when the buffer has no
-    // spare capacity, and fill reads that as Incomplete, so an empty read
-    // buffer drops every connection on its first read.
+    // Biggest single allocation per connection. Starting it empty is safe,
+    // BytesMut grows from 64 on the first chunk_mut, but it ramps and every
+    // early read pays for it. Reserve after the socket says readable instead.
     let mut read = BytesMut::with_capacity(BUFFER);
     // The write buffer can be lazy: a connection that is only held open and
     // never answered needs none. 5000 idle connections measured 5.8 KB of

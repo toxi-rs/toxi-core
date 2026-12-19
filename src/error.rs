@@ -92,10 +92,88 @@ pub enum Error {
     /// A string could not be decoded as valid UTF-8.
     #[error(transparent)]
     Utf8(#[from] std::str::Utf8Error),
+    /// An error from outside Toxi, carrying the status it should answer with.
+    ///
+    /// Built by [`Error::with_status`]. The source is kept, so a database
+    /// driver's own error still shows up in the chain.
+    #[error("{message}")]
+    Foreign {
+        status: http::StatusCode,
+        message: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
-/// A specialized Result type for Toxi applications
-pub type Result<T> = std::result::Result<T, Error>;
+/// A specialized Result type for Toxi applications.
+///
+/// The error defaults to [`Error`], so `Result<Response>` reads as before.
+/// The second parameter exists so that this alias, which the prelude pulls
+/// into scope, does not break code or derive macros that write a two
+/// parameter `Result`.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Any error at all, so `?` works in a handler on errors Toxi has never
+/// heard of.
+///
+/// Handlers may return `Result<Response, E>` for any `E: Into<Error>`, and
+/// every `std::error::Error` converts into this one. So a handler written
+/// against a database library Toxi knows nothing about needs no conversion:
+///
+/// ```rust,ignore
+/// use toxi::prelude::*;
+///
+/// async fn show(State(db): State<MyPool>) -> AnyResult<Response> {
+///     let row = some_orm::find(&db, 1).await?;   // not a Toxi error
+///     Ok(Response::json(row))
+/// }
+/// ```
+///
+/// It answers 500. A [`Error`] put through it keeps its own status, so
+/// `Err(Error::NotFound(..))?` inside such a handler is still a 404.
+pub struct AnyError(Box<dyn std::error::Error + Send + Sync>);
+
+/// `Result` for handlers that return [`AnyError`].
+pub type AnyResult<T> = std::result::Result<T, AnyError>;
+
+impl AnyError {
+    /// The error underneath, for matching or downcasting.
+    pub fn into_inner(self) -> Box<dyn std::error::Error + Send + Sync> {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for AnyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl std::fmt::Display for AnyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+// Deliberately not `std::error::Error`: the blanket below would collide with
+// the reflexive `From<T> for T` if it were.
+impl<E: std::error::Error + Send + Sync + 'static> From<E> for AnyError {
+    fn from(err: E) -> Self {
+        AnyError(Box::new(err))
+    }
+}
+
+impl From<AnyError> for Error {
+    fn from(err: AnyError) -> Self {
+        match err.0.downcast::<Error>() {
+            Ok(inner) => *inner,
+            Err(other) => Error::InternalServerErrorWithSource {
+                message: other.to_string(),
+                source: other,
+            },
+        }
+    }
+}
 
 impl Error {
     /// Create a new `InternalServerError` while preserving the original source error.
@@ -122,6 +200,28 @@ impl Error {
         }
     }
 
+    /// Wrap any error and pick the status it answers with.
+    ///
+    /// For errors Toxi has no variant for, which is every error from a
+    /// database library it does not ship:
+    ///
+    /// ```rust,ignore
+    /// let row = orm::find(id).await.map_err(|e| match e {
+    ///     orm::Error::NotFound => Error::with_status(StatusCode::NOT_FOUND, e),
+    ///     other => Error::internal(other),
+    /// })?;
+    /// ```
+    pub fn with_status<E: std::error::Error + Send + Sync + 'static>(
+        status: http::StatusCode,
+        err: E,
+    ) -> Self {
+        Error::Foreign {
+            status,
+            message: err.to_string(),
+            source: Box::new(err),
+        }
+    }
+
     /// Get the HTTP status code for this error
     pub fn status_code(&self) -> hyper::StatusCode {
         match self {
@@ -135,6 +235,7 @@ impl Error {
             Error::PayloadTooLarge(_) => hyper::StatusCode::PAYLOAD_TOO_LARGE,
             Error::ServiceUnavailable(_) => hyper::StatusCode::SERVICE_UNAVAILABLE,
             Error::MethodNotAllowed(_) => hyper::StatusCode::METHOD_NOT_ALLOWED,
+            Error::Foreign { status, .. } => *status,
             Error::InternalServerError(_)
             | Error::InternalServerErrorWithSource { .. }
             | Error::Hyper(_)
@@ -178,6 +279,7 @@ pub fn render_ignition_error(error: &Error) -> String {
         Error::SerdeUrlEncoded(_) => "URL Encoded Error",
         Error::Http(_) => "HTTP Error",
         Error::Utf8(_) => "UTF-8 Encoding Error",
+        Error::Foreign { status, .. } => status.canonical_reason().unwrap_or("Error"),
     };
 
     let error_message = error.to_string();
@@ -303,4 +405,48 @@ pub fn render_ignition_error(error: &Error) -> String {
     </div>
 </body>
 </html>"#, error_type, error_type, error_message, error_message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("a library Toxi has never heard of")]
+    struct Foreign;
+
+    #[test]
+    fn any_error_takes_a_stranger() {
+        let e: Error = AnyError::from(Foreign).into();
+        assert_eq!(e.status_code(), http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(std::error::Error::source(&e).is_some());
+    }
+
+    // round tripping a Toxi error through the box must not turn a 404 into a 500
+    #[test]
+    fn any_error_keeps_a_toxi_status() {
+        let e: Error = AnyError::from(Error::NotFound("widget".into())).into();
+        assert_eq!(e.status_code(), http::StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn with_status_picks_the_status_and_keeps_the_source() {
+        let e = Error::with_status(http::StatusCode::CONFLICT, Foreign);
+        assert_eq!(e.status_code(), http::StatusCode::CONFLICT);
+        assert!(e.is_client_error());
+        assert_eq!(e.to_string(), "a library Toxi has never heard of");
+        assert!(std::error::Error::source(&e).is_some());
+    }
+
+    #[test]
+    fn result_still_defaults_to_the_toxi_error() {
+        fn one() -> Result<u8> {
+            Err(Error::BadRequest("no".into()))
+        }
+        fn two() -> Result<u8, Foreign> {
+            Err(Foreign)
+        }
+        assert!(one().is_err());
+        assert!(two().is_err());
+    }
 }

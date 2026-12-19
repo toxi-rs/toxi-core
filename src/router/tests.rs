@@ -29,7 +29,8 @@ fn echo(name: &'static str) -> impl Handler<ToxiRequest> {
             .and_then(|v| v.as_str())
             .unwrap_or("<none>")
             .to_string();
-        Ok(ToxiResponse::text(captured))
+        // a handler that cannot fail returns the response, no Ok
+        ToxiResponse::text(captured)
     }
 }
 
@@ -38,8 +39,8 @@ async fn a_literal_segment_beats_a_parameter_whatever_the_order() {
     // Registration order used to decide this, so `/users/me` was unreachable
     // behind `/users/:id`.
     let mut router = Router::new();
-    router.get("/users/:id", || async { Ok(ToxiResponse::text("by-id")) });
-    router.get("/users/me", || async { Ok(ToxiResponse::text("me")) });
+    router.get("/users/:id", || async { ToxiResponse::text("by-id") });
+    router.get("/users/me", || async { ToxiResponse::text("me") });
 
     assert_eq!(body_of(&router, "/users/me").await, "me");
     assert_eq!(body_of(&router, "/users/42").await, "by-id");
@@ -48,8 +49,8 @@ async fn a_literal_segment_beats_a_parameter_whatever_the_order() {
 #[tokio::test]
 async fn a_dead_end_under_a_literal_falls_back_to_the_parameter() {
     let mut router = Router::new();
-    router.get("/users/me", || async { Ok(ToxiResponse::text("me")) });
-    router.get("/users/:id/posts", || async { Ok(ToxiResponse::text("posts")) });
+    router.get("/users/me", || async { ToxiResponse::text("me") });
+    router.get("/users/:id/posts", || async { ToxiResponse::text("posts") });
 
     // `/users/me/posts` starts down the literal branch, which has nothing at
     // that depth, and has to come back for the parameter.
@@ -98,8 +99,8 @@ async fn a_named_catch_all_is_addressable() {
 #[tokio::test]
 async fn a_literal_route_wins_over_a_catch_all() {
     let mut router = Router::new();
-    router.get("/*", || async { Ok(ToxiResponse::text("catch-all")) });
-    router.get("/health", || async { Ok(ToxiResponse::text("health")) });
+    router.get("/*", || async { ToxiResponse::text("catch-all") });
+    router.get("/health", || async { ToxiResponse::text("health") });
 
     assert_eq!(body_of(&router, "/health").await, "health");
     assert_eq!(body_of(&router, "/anything/else").await, "catch-all");
@@ -108,7 +109,7 @@ async fn a_literal_route_wins_over_a_catch_all() {
 #[tokio::test]
 async fn a_parameter_does_not_swallow_a_slash() {
     let mut router = Router::new();
-    router.get("/users/:id", || async { Ok(ToxiResponse::text("one")) });
+    router.get("/users/:id", || async { ToxiResponse::text("one") });
 
     assert!(matches!(
         send(&router, Method::GET, "/users/1/2").await,
@@ -119,7 +120,7 @@ async fn a_parameter_does_not_swallow_a_slash() {
 #[tokio::test]
 async fn a_parameter_does_not_match_an_empty_segment() {
     let mut router = Router::new();
-    router.get("/users/:id", || async { Ok(ToxiResponse::text("one")) });
+    router.get("/users/:id", || async { ToxiResponse::text("one") });
 
     assert!(matches!(
         send(&router, Method::GET, "/users/").await,
@@ -130,7 +131,7 @@ async fn a_parameter_does_not_match_an_empty_segment() {
 #[tokio::test]
 async fn a_trailing_slash_is_a_different_path() {
     let mut router = Router::new();
-    router.get("/users", || async { Ok(ToxiResponse::text("list")) });
+    router.get("/users", || async { ToxiResponse::text("list") });
 
     assert_eq!(body_of(&router, "/users").await, "list");
     assert!(matches!(
@@ -142,7 +143,7 @@ async fn a_trailing_slash_is_a_different_path() {
 #[tokio::test]
 async fn head_is_served_by_the_get_handler() {
     let mut router = Router::new();
-    router.get("/ping", || async { Ok(ToxiResponse::text("pong")) });
+    router.get("/ping", || async { ToxiResponse::text("pong") });
 
     let res = send(&router, Method::HEAD, "/ping").await.expect("handled");
     assert_eq!(res.status(), http::StatusCode::OK);
@@ -151,8 +152,8 @@ async fn head_is_served_by_the_get_handler() {
 #[tokio::test]
 async fn the_allowed_methods_are_reported_on_a_405() {
     let mut router = Router::new();
-    router.get("/users", || async { Ok(ToxiResponse::text("list")) });
-    router.delete("/users", || async { Ok(ToxiResponse::text("gone")) });
+    router.get("/users", || async { ToxiResponse::text("list") });
+    router.delete("/users", || async { ToxiResponse::text("gone") });
 
     let Err(Error::MethodNotAllowed(message)) = send(&router, Method::POST, "/users").await
     else {
@@ -165,8 +166,8 @@ async fn the_allowed_methods_are_reported_on_a_405() {
 #[tokio::test]
 async fn a_405_is_not_raised_when_another_pattern_serves_the_method() {
     let mut router = Router::new();
-    router.post("/users/me", || async { Ok(ToxiResponse::text("me")) });
-    router.get("/users/:id", || async { Ok(ToxiResponse::text("by-id")) });
+    router.post("/users/me", || async { ToxiResponse::text("me") });
+    router.get("/users/:id", || async { ToxiResponse::text("by-id") });
 
     // The literal branch has no GET, so the request belongs to the parameter
     // route rather than being rejected.
@@ -176,7 +177,7 @@ async fn a_405_is_not_raised_when_another_pattern_serves_the_method() {
 #[tokio::test]
 async fn an_unhandled_options_request_is_a_preflight() {
     let mut router = Router::new();
-    router.get("/users", || async { Ok(ToxiResponse::text("list")) });
+    router.get("/users", || async { ToxiResponse::text("list") });
 
     let res = send(&router, Method::OPTIONS, "/users").await.expect("handled");
     assert_eq!(res.status(), http::StatusCode::NO_CONTENT);
@@ -185,15 +186,15 @@ async fn an_unhandled_options_request_is_a_preflight() {
 #[tokio::test]
 async fn re_registering_a_route_replaces_it() {
     let mut router = Router::new();
-    router.get("/x", || async { Ok(ToxiResponse::text("first")) });
-    router.get("/x", || async { Ok(ToxiResponse::text("second")) });
+    router.get("/x", || async { ToxiResponse::text("first") });
+    router.get("/x", || async { ToxiResponse::text("second") });
     assert_eq!(body_of(&router, "/x").await, "second");
 }
 
 #[tokio::test]
 async fn the_root_path_routes() {
     let mut router = Router::new();
-    router.get("/", || async { Ok(ToxiResponse::text("root")) });
+    router.get("/", || async { ToxiResponse::text("root") });
     assert_eq!(body_of(&router, "/").await, "root");
 }
 
@@ -208,7 +209,7 @@ async fn several_parameters_are_captured_in_order() {
             p.0.get("section").unwrap(),
             p.0.get("slug").unwrap()
         );
-        Ok(ToxiResponse::text(joined))
+        ToxiResponse::text(joined)
     });
 
     assert_eq!(
@@ -224,9 +225,9 @@ async fn dispatch_does_not_depend_on_how_many_routes_exist() {
     let mut router = Router::new();
     for i in 0..500 {
         let path: &'static str = Box::leak(format!("/route-{i}").into_boxed_str());
-        router.get(path, || async { Ok(ToxiResponse::text("ok")) });
+        router.get(path, || async { ToxiResponse::text("ok") });
     }
-    router.get("/last", || async { Ok(ToxiResponse::text("last")) });
+    router.get("/last", || async { ToxiResponse::text("last") });
     assert_eq!(body_of(&router, "/last").await, "last");
     assert_eq!(body_of(&router, "/route-499").await, "ok");
 }
@@ -273,7 +274,7 @@ async fn test_handler_with_12_extractors() {
 #[tokio::test]
 async fn test_method_not_allowed_when_path_exists() {
     let mut router = Router::new();
-    router.get("/users", || async { Ok(crate::ToxiResponse::text("ok")) });
+    router.get("/users", || async { crate::ToxiResponse::text("ok") });
     let req = http::Request::builder()
         .method(Method::POST)
         .uri("/users")
@@ -360,9 +361,9 @@ async fn test_router_layer() {
         .layer(MyLayer);
     router.get("/", |req: ToxiRequest| async move {
         if req.extensions().get::<String>().map(|s| s == "middleware_called").unwrap_or(false) {
-            Ok(ToxiResponse::text("middleware_ok"))
+            ToxiResponse::text("middleware_ok")
         } else {
-            Ok(ToxiResponse::text("middleware_fail"))
+            ToxiResponse::text("middleware_fail")
         }
     });
 
@@ -415,7 +416,7 @@ async fn test_cors_preflight_response() {
             allow_credentials: true,
             max_age: 7200,
         });
-    router.get("/test", || async { Ok(ToxiResponse::text("ok")) });
+    router.get("/test", || async { ToxiResponse::text("ok") });
 
     let req = http::Request::builder()
         .method(Method::OPTIONS)
@@ -438,7 +439,7 @@ async fn test_cors_config_applied_at_server_layer() {
     // Verify the router still dispatches normally when CORS is configured.
     let mut router = Router::new()
         .with_cors(CorsConfig::permissive());
-    router.get("/test", || async { Ok(ToxiResponse::text("ok")) });
+    router.get("/test", || async { ToxiResponse::text("ok") });
 
     let req = http::Request::builder()
         .method(Method::GET)
@@ -457,7 +458,7 @@ async fn test_cors_config_applied_at_server_layer() {
 #[tokio::test]
 async fn test_no_cors_when_not_configured() {
     let mut router = Router::new();
-    router.get("/test", || async { Ok(ToxiResponse::text("ok")) });
+    router.get("/test", || async { ToxiResponse::text("ok") });
 
     let req = http::Request::builder()
         .method(Method::GET)

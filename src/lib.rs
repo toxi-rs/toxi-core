@@ -120,10 +120,14 @@ pub mod versioning;
 /// Backwards-compatible re-exports for cookies and form data.
 pub mod cookie;
 
+/// WebSocket sockets, behind the `ws` feature.
+#[cfg(feature = "ws")]
+pub mod ws;
+
 // ── Re-exports ───────────────────────────────────────────────────────
 
 /// Core error and result types.
-pub use error::{Error, Result};
+pub use error::{AnyError, AnyResult, Error, Result};
 
 /// Common request extractors.
 pub use extract::{FromRequest, Json, Path, Query, State, Form, Cookies, Body, WebSocketUpgrade, PathParams};

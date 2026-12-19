@@ -9,7 +9,7 @@ use toxi_core::types::ToxiResponse;
 
 fn build_router(cors: CorsConfig) -> Router {
     let mut router = Router::new().with_cors(cors.clone());
-    router.get("/test", || async { Ok(ToxiResponse::text("ok")) });
+    router.get("/test", || async { ToxiResponse::text("ok") });
     router
 }
 
@@ -117,7 +117,7 @@ async fn test_cors_preflight_headers() {
 async fn test_no_cors_when_not_configured() {
     let _ = env_logger::try_init();
     let mut router = Router::new();
-    router.get("/test", || async { Ok(ToxiResponse::text("ok")) });
+    router.get("/test", || async { ToxiResponse::text("ok") });
     let service = BodyAdapter::new(router);
     let (addr, _shutdown) = start_server(service).await;
 

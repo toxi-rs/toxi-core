@@ -60,6 +60,31 @@ impl Endpoint for EndpointService {
 // For CORS at the router level, use custom middleware that only modifies headers
 // without changing the body type.
 
+/// What a handler is allowed to return.
+///
+/// A handler may hand back a [`ToxiResponse`], or a `Result<ToxiResponse, E>`
+/// for any error that converts into [`Error`]. That second one is how a
+/// handler carries an error from a library Toxi does not ship: write
+/// `impl From<MyError> for toxi::Error`, or use
+/// [`AnyError`](crate::error::AnyError) and skip even that.
+pub trait IntoHandlerResult {
+    fn into_handler_result(self) -> Result<ToxiResponse>;
+}
+
+impl IntoHandlerResult for ToxiResponse {
+    #[inline]
+    fn into_handler_result(self) -> Result<ToxiResponse> {
+        Ok(self)
+    }
+}
+
+impl<E: Into<Error>> IntoHandlerResult for std::result::Result<ToxiResponse, E> {
+    #[inline]
+    fn into_handler_result(self) -> Result<ToxiResponse> {
+        self.map_err(Into::into)
+    }
+}
+
 /// Trait for async functions that can be used as handlers
 pub trait Handler<Args>: Clone + Send + Sync + 'static {
     fn call(&self, req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>>;
@@ -91,24 +116,28 @@ where
 }
 
 // Handler for Fn() -> Fut (no extractors)
-impl<F, Fut> Handler<()> for F
+impl<F, Fut, R> Handler<()> for F
 where
     F: Fn() -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = Result<ToxiResponse>> + Send + 'static,
+    Fut: Future<Output = R> + Send + 'static,
+    R: IntoHandlerResult + 'static,
 {
     fn call(&self, _req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>> {
-        Box::pin(self())
+        let fut = self();
+        Box::pin(async move { fut.await.into_handler_result() })
     }
 }
 
 // Handler for Fn(ToxiRequest) -> Fut (raw request)
-impl<F, Fut> Handler<ToxiRequest> for F
+impl<F, Fut, R> Handler<ToxiRequest> for F
 where
     F: Fn(ToxiRequest) -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = Result<ToxiResponse>> + Send + 'static,
+    Fut: Future<Output = R> + Send + 'static,
+    R: IntoHandlerResult + 'static,
 {
     fn call(&self, req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>> {
-        Box::pin(self(req))
+        let fut = self(req);
+        Box::pin(async move { fut.await.into_handler_result() })
     }
 }
 
@@ -124,17 +153,18 @@ macro_rules! impl_handler_for_fn {
     // impl_handler_for_fn!(T1, T2, T3): user-supplied type idents
     ($($T:ident),+) => {
         #[allow(non_snake_case)]
-        impl<F, Fut, $($T,)*> Handler<($($T,)*)> for F
+        impl<F, Fut, R, $($T,)*> Handler<($($T,)*)> for F
         where
             F: Fn($($T,)*) -> Fut + Clone + Send + Sync + 'static,
-            Fut: Future<Output = Result<ToxiResponse>> + Send + 'static,
+            Fut: Future<Output = R> + Send + 'static,
+            R: $crate::router::IntoHandlerResult + 'static,
             $($T: $crate::extract::FromRequest + Send + 'static,)*
         {
-            fn call(&self, mut req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>> {
+            fn call(&self, mut req: ToxiRequest) -> Pin<Box<dyn Future<Output = $crate::Result<ToxiResponse>> + Send>> {
                 let handler = self.clone();
                 Box::pin(async move {
                     $(let $T = $T::from_request(&mut req).await?;)*
-                    handler($($T,)*).await
+                    $crate::router::IntoHandlerResult::into_handler_result(handler($($T,)*).await)
                 })
             }
         }
