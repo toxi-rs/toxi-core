@@ -273,14 +273,13 @@ where
         }
         HttpVersion::Auto => {
             let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor);
-            // Same windows as the HTTP/2-only path: an Auto server that
-            // negotiates h2 should not reserve more per connection than one
-            // configured for h2 outright.
+            // An Auto server that negotiates h2 gets the same settings as
+            // one configured for h2 outright. These two drifted apart once,
+            // with adaptive_window on here and off there.
             builder
                 .http2()
                 .initial_stream_window_size(H2_STREAM_WINDOW)
                 .initial_connection_window_size(H2_CONNECTION_WINDOW)
-                .adaptive_window(true)
                 .timer(hyper_util::rt::TokioTimer::new())
                 .keep_alive_interval(std::time::Duration::from_secs(30))
                 .keep_alive_timeout(std::time::Duration::from_secs(20));
