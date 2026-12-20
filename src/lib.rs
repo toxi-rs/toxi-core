@@ -42,8 +42,9 @@
 //!
 //! - **Extractors**: Types implementing [`FromRequest`] that pull typed data from requests
 //!   (`Json<T>`, `Path<T>`, `Query<T>`, `State<T>`, etc.)
-//! - **Handlers**: Async functions whose parameters are extractors, up to 12 by default
-//!   (extendable via [`impl_handler_for_fn!`](macro@crate::impl_handler_for_fn))
+//! - **Handlers**: Async functions whose parameters are extractors, up to 12.
+//!   Past twelve, bundle several into one type that implements
+//!   [`FromRequest`] and take that instead
 //! - **Middleware**: Tower-compatible layers applied via [`Router::layer`] or
 //!   [`Server::with_cors`]
 //! - **HTTP/2**: Server supports HTTP/2 via ALPN when TLS is enabled, or via

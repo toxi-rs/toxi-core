@@ -408,14 +408,7 @@ async fn test_cors_config_restrictive() {
 
 #[tokio::test]
 async fn test_cors_preflight_response() {
-    let mut router = Router::new()
-        .with_cors(CorsConfig {
-            allowed_origins: vec!["http://localhost:3000".to_string()],
-            allowed_methods: vec!["GET".to_string(), "POST".to_string()],
-            allowed_headers: vec!["Content-Type".to_string()],
-            allow_credentials: true,
-            max_age: 7200,
-        });
+    let mut router = Router::new();
     router.get("/test", || async { ToxiResponse::text("ok") });
 
     let req = http::Request::builder()
@@ -435,10 +428,8 @@ async fn test_cors_preflight_response() {
 
 #[tokio::test]
 async fn test_cors_config_applied_at_server_layer() {
-    // CORS headers are attached by BodyAdapter (server layer), not by Router::handle.
-    // Verify the router still dispatches normally when CORS is configured.
-    let mut router = Router::new()
-        .with_cors(CorsConfig::permissive());
+    // CORS belongs to the server, so a router on its own never stamps it.
+    let mut router = Router::new();
     router.get("/test", || async { ToxiResponse::text("ok") });
 
     let req = http::Request::builder()

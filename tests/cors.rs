@@ -7,8 +7,8 @@ use toxi_core::router::{CorsConfig, Router};
 use toxi_core::server::BodyAdapter;
 use toxi_core::types::ToxiResponse;
 
-fn build_router(cors: CorsConfig) -> Router {
-    let mut router = Router::new().with_cors(cors.clone());
+fn build_router(_cors: CorsConfig) -> Router {
+    let mut router = Router::new();
     router.get("/test", || async { ToxiResponse::text("ok") });
     router
 }

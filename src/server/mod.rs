@@ -63,7 +63,7 @@ use hyper_util::service::TowerToHyperService;
 pub(crate) mod accept;
 #[cfg(feature = "h1")]
 mod h1;
-mod adapter;
+pub(crate) mod adapter;
 
 pub use adapter::BodyAdapter;
 use accept::Serving;

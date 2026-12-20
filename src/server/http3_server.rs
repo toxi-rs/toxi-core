@@ -145,9 +145,17 @@ where
         let body = if buf.is_empty() { Body::empty() } else { Body::from(buf.freeze()) };
         let toxi_req = Request::from_parts(parts, body);
 
+        // Kept for the log line, which is written after the request has
+        // been consumed and is the only place a 5xx's detail survives.
+        let method = toxi_req.method().clone();
+        let uri = toxi_req.uri().clone();
+
         let response = match service.call(toxi_req).await {
             Ok(r) => r,
-            Err(e) => ToxiResponse::from(e),
+            Err(e) => {
+                crate::server::adapter::log_failure(&method, &uri, &e);
+                ToxiResponse::from(e)
+            }
         };
 
         let (res_parts, res_body) = response.into_inner().into_parts();

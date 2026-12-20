@@ -141,14 +141,32 @@ where
     }
 }
 
-/// Generate [`Handler`] implementations for functions with the given number
-/// of extractors. The built-in set covers arities 1 through 12. Users can
-/// extend beyond 12:
+/// Generate [`Handler`] implementations for functions taking this many
+/// extractors.
+///
+/// Internal to this crate, and it has to be: the impl it writes has an
+/// uncovered type parameter in the self position, so the orphan rule
+/// refuses it from anywhere else (E0210). The way past twelve extractors
+/// is to bundle some of them into one type that implements
+/// [`FromRequest`](crate::extract::FromRequest) and take that:
 ///
 /// ```rust,ignore
-/// toxi::impl_handler_for_fn!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14);
+/// struct Context {
+///     user: AuthUser,
+///     tenant: Tenant,
+///     tracing: RequestId,
+/// }
+///
+/// impl FromRequest for Context {
+///     async fn from_request(req: &mut Request) -> Result<Self> {
+///         Ok(Self {
+///             user: AuthUser::from_request(req).await?,
+///             tenant: Tenant::from_request(req).await?,
+///             tracing: RequestId::from_request(req).await?,
+///         })
+///     }
+/// }
 /// ```
-#[macro_export]
 macro_rules! impl_handler_for_fn {
     // impl_handler_for_fn!(T1, T2, T3): user-supplied type idents
     ($($T:ident),+) => {
@@ -171,8 +189,7 @@ macro_rules! impl_handler_for_fn {
     };
 }
 
-// Built-in handler arities 1 through 12.
-// To add more: impl_handler_for_fn!(T1, T2, ..., T13, T14);
+// Handler arities 1 through 12. More can only be added here.
 impl_handler_for_fn!(T1);
 impl_handler_for_fn!(T1, T2);
 impl_handler_for_fn!(T1, T2, T3);

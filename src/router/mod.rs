@@ -41,23 +41,25 @@ pub struct Router {
     // sit behind an RwLock and every request took a read lock on the same
     // cache line, which is fine on four cores and stops scaling on sixty.
     extensions: Option<Arc<http::Extensions>>,
-    // Both are cloned once per request by `Service::call`, because hyper's
-    // Service takes `&self` while tower's takes `&mut self`, so the future has
-    // to own what it reads. Behind an Arc that clone is an atomic increment;
-    // as a bare Vec it was a heap allocation per request, and CorsConfig
-    // carries four Vec<String> that were deep-copied with it.
+    // Cloned once per request by `Service::call`, because hyper's Service
+    // takes `&self` while tower's takes `&mut self`, so the future has to
+    // own what it reads. Behind an Arc that clone is an atomic increment;
+    // as a bare Vec it was a heap allocation per request.
     middleware: Arc<Vec<Middleware>>,
-    cors_config: Option<Arc<CorsConfig>>,
 }
 
 impl Router {
-    /// Create an empty router with no routes, middleware, or CORS configuration.
+    /// Create an empty router with no routes and no middleware.
+    ///
+    /// CORS is configured on the server, with
+    /// [`Server::with_cors`](crate::server::Server::with_cors) or
+    /// [`SecureServer::with_cors`](crate::tls::SecureServer::with_cors), so
+    /// that it reaches error responses as well as handler responses.
     pub fn new() -> Self {
         Self {
             routes: Arc::new(Tree::new()),
             extensions: None,
             middleware: Arc::new(Vec::new()),
-            cors_config: None,
         }
     }
 
@@ -150,37 +152,6 @@ impl Router {
         L::Service: Endpoint,
     {
         self.layer(layer)
-    }
-
-    /// Configure CORS for this router.
-    ///
-    /// This adds CORS headers to all responses, including preflight OPTIONS requests.
-    /// This is a framework-level CORS implementation that doesn't require tower-http.
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// use toxi::prelude::*;
-    ///
-    /// let router = Router::new()
-    ///     .with_cors(CorsConfig {
-    ///         allowed_origins: vec!["http://localhost:3000".to_string()],
-    ///         allowed_methods: vec!["GET".to_string(), "POST".to_string()],
-    ///         allowed_headers: vec!["Content-Type".to_string(), "Authorization".to_string()],
-    ///         allow_credentials: true,
-    ///         max_age: 3600,
-    ///     });
-    /// ```
-    ///
-    /// For development, you can use the permissive config:
-    ///
-    /// ```rust,ignore
-    /// let router = Router::new()
-    ///     .with_cors(CorsConfig::permissive());
-    /// ```
-    pub fn with_cors(mut self, config: CorsConfig) -> Self {
-        self.cors_config = Some(Arc::new(config));
-        self
     }
 
     /// Internal: wrap the handler, apply router-level middleware, and register
