@@ -261,11 +261,36 @@ where
         let http1_cors = cors_config.clone();
         
         tokio::spawn(async move {
-            let listener = tokio::net::TcpListener::bind(http1_addr).await.unwrap();
+            // Both of these used to unwrap. A port already taken panicked a
+            // worker thread instead of reporting anything, and an accept()
+            // error did the same from inside the loop, which is reachable
+            // with EMFILE: the hole every other accept loop had fixed.
+            let listener = match tokio::net::TcpListener::bind(http1_addr).await {
+                Ok(listener) => listener,
+                Err(e) => {
+                    log::error!("HTTP/1.1 half of the HTTP/3 listener could not bind {http1_addr}: {e}");
+                    return;
+                }
+            };
             log::info!("HTTP/1.1 server listening on http://{}", http1_addr);
-            
+
             loop {
-                let (stream, _) = listener.accept().await.unwrap();
+                let (stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        let out_of_descriptors = matches!(
+                            e.raw_os_error(),
+                            Some(code) if code == 24 || code == 23
+                        );
+                        if out_of_descriptors {
+                            log::error!("accept: out of file descriptors, pausing 100ms ({e})");
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        } else {
+                            log::debug!("accept failed: {e}");
+                        }
+                        continue;
+                    }
+                };
                 let io = TokioIo::new(stream);
                 let service = http1_service.clone();
                 let cors = http1_cors.clone();

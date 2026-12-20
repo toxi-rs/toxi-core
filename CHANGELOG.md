@@ -8,6 +8,7 @@ which remains the full documentation hub.
 
 ### Fixed
 
+- `Server::listen_h3` panicked a worker thread instead of reporting anything when the HTTP/1.1 half of the listener could not bind, and did it again on every `accept()` error, which is reachable with EMFILE. It was the one accept loop the earlier round of this fix did not reach, because it sits behind the `http3` feature. Reproduced by starting a second instance on a port the first still held: `thread 'tokio-rt-worker' panicked at src/server/mod.rs:264`, the TCP half silently gone, the process still up and looking healthy.
 - `Path<i64>`, `Path<String>` and every other single scalar failed with "invalid type: map, expected i64" on a route like `/boards/:id`, which is the most common shape there is. The scalar methods on the parameter deserializer were forwarded to `deserialize_any`, which hands back the whole parameter map. They now take the one captured segment, and say so plainly when the route captured a different number.
 - A `ws::WebSocket` handler that only ever sends, which is what a notification or live-updates socket is, transmitted nothing at all. `send` queued the frame for the next `recv` to flush, and a handler that never reads never calls `recv`, so every frame sat in the write buffer for the life of the connection with no error anywhere. `send` now writes immediately until the handler takes its first `recv`; after that it batches exactly as before, so the pipelined numbers are unchanged.
 
