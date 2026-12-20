@@ -14,6 +14,8 @@ which remains the full documentation hub.
 
 ### Security
 
+- The debug error page was served whenever `TOXI_ENV` was unset, so a deployment that set no environment showed the internal error, including database connection failures and filesystem paths, to anyone who asked for HTML. Unset now means production. `toxi dev` sets `TOXI_ENV=development` itself.
+
 - Chunked trailers were read with no limit, so one client could pin a core and grow memory without bound. Capped at 8 KiB.
 - `Transfer-Encoding` split across header lines was read a line at a time, so a request could be framed one way here and another by a proxy in front. Request smuggling.
 - A handler's own `Content-Length` framed the response, so one that did not match the body let the handler split the response.

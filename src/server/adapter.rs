@@ -208,9 +208,12 @@ where
 fn in_development() -> bool {
     static DEV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DEV.get_or_init(|| {
+        // Unset means production. This page carries the internal error, so
+        // the deployment that forgot to set anything must not get it.
+        // `toxi dev` sets TOXI_ENV=development for you.
         std::env::var("TOXI_ENV")
             .map(|v| v == "development")
-            .unwrap_or(true)
+            .unwrap_or(false)
     })
 }
 
