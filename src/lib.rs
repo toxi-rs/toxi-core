@@ -110,11 +110,14 @@ pub mod serverless;
 /// [`SecureServer`](tls::SecureServer) for serving over HTTPS with ALPN negotiation.
 pub mod tls;
 
-/// Type aliases for requests, responses, and boxed bodies.
+/// The request, response and body types every handler sees.
 ///
-/// - [`ToxiRequest`], the framework's request type (`http::Request<BoxBody>`)
-/// - [`ToxiResponse`], the framework's response type
-/// - [`BoxBody`], the erased body type used internally
+/// - [`Body`](types::Body), a concrete enum: `Empty`, `Full`, hyper's
+///   `Incoming`, or `Boxed` for anything else. The common cases cost no
+///   allocation. `BoxBody` and `ToxiBody` are aliases for it.
+/// - [`ToxiRequest`], `http::Request<Body>`
+/// - [`ToxiResponse`], a newtype over `http::Response<Body>` that adds
+///   constructors and derefs to the inner response
 pub mod types;
 
 /// API versioning with [`ApiVersion`] and [`VersionedRouter`].
@@ -126,6 +129,10 @@ pub mod cookie;
 /// WebSocket sockets, behind the `ws` feature.
 #[cfg(feature = "ws")]
 pub mod ws;
+
+/// `multipart/form-data` uploads, behind the `multipart` feature.
+#[cfg(feature = "multipart")]
+pub mod multipart;
 
 // ── Re-exports ───────────────────────────────────────────────────────
 
