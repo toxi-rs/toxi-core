@@ -36,6 +36,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pemfile = "2.1"
 prost = { version = "0.13", optional = true }
 tokio-tungstenite = { version = "0.24", optional = true }
+multer = { version = "3", optional = true }
 cookie = "0.18"
 sha1 = "0.10"
 base64 = "0.22"
@@ -44,7 +45,7 @@ toxi-config = { version = "4" }
 
 [dev-dependencies]
 tokio-tungstenite = "0.24"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 env_logger = "0.11"
 divan = { package = "codspeed-divan-compat", version = "5" }
 serde_urlencoded = "0.7.1"
@@ -100,7 +101,12 @@ tls-aws-lc = ["rustls/aws-lc-rs", "tokio-rustls/aws-lc-rs"]
 http3 = ["h3", "quinn", "h3-quinn"]
 
 # unary gRPC framing + status trailers over the HTTP/2 server
-grpc = ["dep:prost"]
+# The client half of hyper comes with it: a service that serves gRPC is
+# usually calling one too.
+grpc = ["dep:prost", "hyper/client"]
+
+# multipart/form-data uploads, streamed field by field
+multipart = ["dep:multer", "tokio/fs"]
 
 # AWS Lambda custom runtime. Polls the runtime API and routes the invocation
 # through a Router, so the same handlers serve a function and a server.

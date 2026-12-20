@@ -137,3 +137,72 @@ async fn an_http1_tls_listener_does_not_claim_h2() {
         ),
     }
 }
+
+/// A TLS listener is the production one. Everything the cleartext server
+/// does, it has to do too, or the hardened deployment is the weaker one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tls_listener_applies_cors() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use toxi_core::router::CorsConfig;
+    use toxi_core::tls::{SecureServer, TlsConfig};
+
+    if !have_certs() {
+        return;
+    }
+
+    let addr = free_port().await;
+    let dir = certs_dir();
+    let tls = TlsConfig::new(
+        dir.join("cert.pem").display().to_string(),
+        dir.join("key.pem").display().to_string(),
+    );
+    let mut cors = CorsConfig::default();
+    cors.allowed_origins = vec!["https://board.example".to_string()];
+
+    let server: SecureServer<Router> = SecureServer::new(router())
+        .with_tls(tls)
+        .with_http_version(HttpVersion::Http1)
+        .with_cors(cors)
+        .with_body_idle_timeout(Duration::from_secs(2))
+        .max_connections(64)
+        .shutdown_timeout(Duration::from_secs(5));
+    tokio::spawn(async move {
+        let _ = server.listen(addr).await;
+    });
+    for _ in 0..200 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut roots = RootCertStore::empty();
+    let pem = std::fs::read(certs_dir().join("ca.pem")).unwrap();
+    for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let mut config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = TlsConnector::from(Arc::new(config));
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let mut stream = connector.connect(name, tcp).await.expect("handshake");
+
+    stream
+        .write_all(
+            b"GET /hello HTTP/1.1\r\nHost: localhost\r\nOrigin: https://board.example\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).await.unwrap();
+    let text = String::from_utf8_lossy(&out).to_lowercase();
+
+    assert!(
+        text.contains("access-control-allow-origin: https://board.example"),
+        "no CORS header on the TLS response: {text}"
+    );
+}

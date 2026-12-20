@@ -115,14 +115,22 @@ impl<T: DeserializeOwned + Send> FromRequest for Query<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BodyLimit(pub usize);
 
+/// How long a request body may go without delivering a byte, put here by
+/// the server. Absent means no idle limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyIdle(pub std::time::Duration);
+
 /// Read the whole body, refusing anything over the configured limit.
 ///
 /// Counts as it streams rather than collecting first, so a chunked body that
-/// never declares a length is held to the same limit as one that does.
+/// never declares a length is held to the same limit as one that does. An
+/// upload that stops arriving is cut off after the configured idle window;
+/// one that keeps arriving is never cut off, however long it takes.
 pub(crate) async fn read_body(req: &mut ToxiRequest) -> Result<bytes::Bytes> {
     use http_body_util::BodyExt;
 
     let limit = req.extensions().get::<BodyLimit>().map(|l| l.0);
+    let idle = req.extensions().get::<BodyIdle>().map(|i| i.0);
 
     // A declared length over the limit is refused before a byte is read.
     if let Some(max) = limit {
@@ -142,7 +150,19 @@ pub(crate) async fn read_body(req: &mut ToxiRequest) -> Result<bytes::Bytes> {
 
     let mut collected = bytes::BytesMut::new();
     let body = req.body_mut();
-    while let Some(frame) = body.frame().await {
+    loop {
+        let next = match idle {
+            Some(window) => match tokio::time::timeout(window, body.frame()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    return Err(Error::BadRequest(format!(
+                        "request body stalled for more than {window:?}"
+                    )))
+                }
+            },
+            None => body.frame().await,
+        };
+        let Some(frame) = next else { break };
         let frame = frame
             .map_err(|e| Error::InternalServerError(format!("Failed to read body: {e}")))?;
         let Some(chunk) = frame.data_ref() else {
@@ -405,7 +425,7 @@ impl WebSocketUpgrade {
                         callback(upgraded, extensions).await;
                     }
                     Err(e) => {
-                        eprintln!("WebSocket upgrade error: {}", e);
+                        log::debug!("WebSocket upgrade failed: {e}");
                     }
                 }
             });
@@ -423,7 +443,13 @@ impl FromRequest for WebSocketUpgrade {
             (upgrade, key)
         };
 
-        if let (Some("websocket"), Some(key)) = (upgrade.as_deref(), key) {
+        // RFC 6455 makes the token case-insensitive, and real clients send
+        // "WebSocket".
+        let is_websocket = upgrade
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
+
+        if let (true, Some(key)) = (is_websocket, key) {
             let on_upgrade = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>();
             let extensions = req.extensions().clone();
 

@@ -61,6 +61,7 @@ pub(crate) async fn serve<S>(
     max_body: usize,
     body_idle: std::time::Duration,
     cors: Option<&std::sync::Arc<crate::server::adapter::ResolvedCors>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Outcome, std::io::Error>
 where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error>,
@@ -99,10 +100,22 @@ where
                 }
             }
 
+            // An idle keep-alive connection has nothing to finish, so a
+            // shutdown closes it at once rather than holding the drain open
+            // for a request that may never come.
+            if read.is_empty() && *shutdown.borrow_and_update() {
+                return Ok(Outcome::Done);
+            }
+
             let before = read.len();
+            let idle = read.is_empty();
             let read_more =
                 tokio::time::timeout(HEAD_TIMEOUT, tokio::io::AsyncReadExt::read_buf(socket, &mut read));
-            match read_more.await {
+            let outcome = tokio::select! {
+                outcome = read_more => outcome,
+                _ = shutdown.changed(), if idle => return Ok(Outcome::Done),
+            };
+            match outcome {
                 // Nothing further is coming within the window. Drop it
                 // quietly: a peer that is this slow is either broken or not
                 // trying to make a request.
@@ -203,7 +216,10 @@ where
         )
         .await?;
 
-        if !keep_alive {
+        // The response is out. A shutdown that arrived while it was being
+        // written is honoured now, with the client answered rather than cut
+        // off mid-reply.
+        if !keep_alive || *shutdown.borrow_and_update() {
             return Ok(Outcome::Done);
         }
 
@@ -238,10 +254,7 @@ fn render_error(error: &Error) -> (StatusCode, HeaderMap, bytes::Bytes) {
         http::header::CONTENT_TYPE,
         http::HeaderValue::from_static("application/json"),
     );
-    let body = format!(
-        "{{\"error\":{}}}",
-        serde_json::Value::String(error.to_string())
-    );
+    let body = crate::error::error_body(error);
     (error.status_code(), headers, bytes::Bytes::from(body))
 }
 

@@ -97,17 +97,32 @@ impl ToxiResponse {
             .unwrap();
         Self(res)
     }
+
+    /// Change the status, keeping the body and headers.
+    ///
+    /// Not every non-2xx is a failure. A readiness endpoint answering 503
+    /// while an instance drains is doing its job, and routing it through
+    /// `Error` logs it as a server fault and replaces the body. This keeps
+    /// both.
+    ///
+    /// ```rust
+    /// # use toxi_core::Response;
+    /// # use toxi_core::StatusCode;
+    /// let draining = Response::json_val(serde_json::json!({"ready": false}))
+    ///     .with_status(StatusCode::SERVICE_UNAVAILABLE);
+    /// assert_eq!(draining.status(), StatusCode::SERVICE_UNAVAILABLE);
+    /// ```
+    pub fn with_status(mut self, status: StatusCode) -> Self {
+        *self.0.status_mut() = status;
+        self
+    }
 }
 
 impl From<Error> for ToxiResponse {
     fn from(error: Error) -> Self {
         let status = error.status_code();
-        let body = serde_json::json!({
-            "error": error.to_string()
-        });
-
-        let fallback = format!(r#"{{"error":"{}"}}"#, status);
-        let json_bytes = serde_json::to_vec(&body).unwrap_or_else(|_| fallback.into_bytes());
+        // One body for every transport, and nothing internal in a 5xx.
+        let json_bytes = crate::error::error_body(&error);
 
         let res = Response::builder()
             .status(status)

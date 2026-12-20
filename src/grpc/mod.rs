@@ -17,6 +17,10 @@ use http_body_util::{BodyExt, StreamBody};
 use crate::error::{Error, Result};
 use crate::types::{Body, ToxiRequest, ToxiResponse};
 
+mod client;
+
+pub use client::{GrpcClient, GrpcStatus};
+
 /// gRPC status codes, the ones a server actually returns.
 pub mod code {
     pub const OK: u16 = 0;
@@ -169,11 +173,30 @@ where
             match decode::<Req>(req).await {
                 Ok(msg) => match f(msg).await {
                     Ok(out) => Ok(reply(&out)),
-                    Err(e) => Ok(status(code::INTERNAL, &e.to_string())),
+                    Err(e) => Ok(status_for(&e)),
                 },
                 Err(e) => Ok(status(code::INVALID_ARGUMENT, &e.to_string())),
             }
         })
+    }
+}
+
+/// A handler error as a gRPC status.
+///
+/// The code comes from the error. The message does not, unless the error is
+/// one the caller caused: an internal failure's text is for the log, and a
+/// caller who gets it back learns about the inside of the process.
+fn status_for(e: &Error) -> ToxiResponse {
+    match e {
+        Error::NotFound(m) => status(code::NOT_FOUND, m),
+        Error::BadRequest(m) => status(code::INVALID_ARGUMENT, m),
+        Error::ServiceUnavailable(m) => status(code::UNAVAILABLE, m),
+        Error::Unauthorized(_) => status(16, "unauthenticated"),
+        Error::Forbidden(_) => status(7, "permission denied"),
+        other => {
+            log::error!("grpc handler failed: {other}");
+            status(code::INTERNAL, "internal error")
+        }
     }
 }
 
@@ -226,6 +249,40 @@ mod tests {
         // declares 40 bytes, carries 4
         let buf = [0u8, 0, 0, 0, 40, 8, 1, 16, 2];
         assert!(decode_frame::<Sum>(&buf).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_handler_error_keeps_its_code_and_loses_its_guts() {
+        use http_body_util::BodyExt;
+
+        let not_found = status_for(&Error::NotFound("widget 7".into()));
+        let trailers = not_found
+            .into_inner()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .trailers()
+            .cloned()
+            .unwrap();
+        assert_eq!(trailers.get("grpc-status").unwrap(), "5");
+        assert_eq!(trailers.get("grpc-message").unwrap(), "widget 7");
+
+        // An internal failure says nothing about the inside of the process.
+        let boom = status_for(&Error::InternalServerError(
+            "pool timed out connecting to postgres://user:pw@db:5432".into(),
+        ));
+        let trailers = boom
+            .into_inner()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .trailers()
+            .cloned()
+            .unwrap();
+        assert_eq!(trailers.get("grpc-status").unwrap(), "13");
+        assert_eq!(trailers.get("grpc-message").unwrap(), "internal error");
     }
 
     #[test]

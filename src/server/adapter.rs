@@ -19,6 +19,7 @@ pub struct BodyAdapter<S> {
     // 0 means no limit. with_body_limit used to store a number that nothing
     // ever read, so every server accepted a body of any size.
     max_body_size: usize,
+    body_idle: Option<std::time::Duration>,
 }
 
 /// CORS headers resolved once at configuration time.
@@ -61,12 +62,20 @@ impl<S> BodyAdapter<S> {
             inner: service,
             cors: None,
             max_body_size: 0,
+            body_idle: None,
         }
     }
 
     /// Refuse request bodies larger than this. 0 means no limit.
     pub fn with_body_limit(mut self, max_bytes: usize) -> Self {
         self.max_body_size = max_bytes;
+        self
+    }
+
+    /// Cut off a request body that stops arriving for this long. Unset
+    /// means no idle limit.
+    pub fn with_body_idle_timeout(mut self, idle: std::time::Duration) -> Self {
+        self.body_idle = Some(idle);
         self
     }
 
@@ -132,11 +141,6 @@ where
             .and_then(|v| v.to_str().ok())
             .map(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
             .unwrap_or(false);
-        // Only the development error page cares, so the Accept header is only
-        // scanned when there is going to be one. This used to run a substring
-        // search over Accept on every request in production.
-        let accept = in_development().then(|| req.headers().get(hyper::header::ACCEPT).cloned());
-
         if is_ws_upgrade {
             log::info!("WebSocket upgrade: {} {}", req.method(), req.uri().path());
         }
@@ -146,6 +150,7 @@ where
         let method = req.method().clone();
         let uri = req.uri().clone();
         let max_body_size = self.max_body_size;
+        let body_idle = self.body_idle;
 
         // hyper's body goes through as-is. it used to be boxed here, which
         // was an allocation on every request before anything happened.
@@ -153,6 +158,9 @@ where
         if max_body_size > 0 {
             req.extensions_mut()
                 .insert(crate::extract::BodyLimit(max_body_size));
+        }
+        if let Some(idle) = body_idle {
+            req.extensions_mut().insert(crate::extract::BodyIdle(idle));
         }
         let fut = self.inner.call(req);
         let cors = self.cors.clone();
@@ -162,59 +170,25 @@ where
                 Ok(response) => {
                     let mut hyper_response: hyper::Response<crate::types::BoxBody> = response.into();
                     // Add CORS headers to successful responses
-                    let adapter = BodyAdapter { inner: (), cors: cors.clone(), max_body_size: 0 };
+                    let adapter = BodyAdapter { inner: (), cors: cors.clone(), max_body_size: 0, body_idle: None };
                     adapter.add_cors_to_response(&mut hyper_response);
                     Ok(hyper_response)
                 },
                 Err(error) => {
                     log_failure(&method, &uri, &error);
 
-                    let accepts_html = accept.flatten().is_some_and(|h| {
-                        h.to_str().unwrap_or("").contains("text/html")
-                    });
-                    if accepts_html && error.is_server_error() {
-                        use bytes::Bytes;
-                        
-                        use hyper::header::{CONTENT_TYPE, SERVER};
-                        
-                        let html = crate::error::render_ignition_error(&error);
-                        
-                        let mut res = hyper::Response::builder()
-                            .status(error.status_code())
-                            .header(CONTENT_TYPE, "text/html; charset=utf-8")
-                            .header(SERVER, crate::response::SERVER_HEADER_VALUE)
-                            .body(crate::types::Body::from(Bytes::from(html)))
-                            .unwrap();
-                        
-                        // Add CORS headers to error responses too
-                        let adapter = BodyAdapter { inner: (), cors: cors.clone(), max_body_size: 0 };
-                        adapter.add_cors_to_response(&mut res);
-                        Ok(res)
-                    } else {
-                        let mut error_response: hyper::Response<crate::types::BoxBody> = ToxiResponse::from(error).into();
-                        // Add CORS headers to error responses
-                        let adapter = BodyAdapter { inner: (), cors, max_body_size: 0 };
-                        adapter.add_cors_to_response(&mut error_response);
-                        Ok(error_response)
-                    }
+                    // Whatever the protocol, a failure reads the same. This
+                    // path used to answer an HTML page while the HTTP/1.1
+                    // codec answered JSON for the same handler.
+                    let mut error_response: hyper::Response<crate::types::BoxBody> =
+                        ToxiResponse::from(error).into();
+                    let adapter = BodyAdapter { inner: (), cors, max_body_size: 0, body_idle: None };
+                    adapter.add_cors_to_response(&mut error_response);
+                    Ok(error_response)
                 }
             }
         })
     }
-}
-
-/// Whether this is a development run. Read once - this used to be a
-/// `std::env::var` on every failing request.
-fn in_development() -> bool {
-    static DEV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DEV.get_or_init(|| {
-        // Unset means production. This page carries the internal error, so
-        // the deployment that forgot to set anything must not get it.
-        // `toxi dev` sets TOXI_ENV=development for you.
-        std::env::var("TOXI_ENV")
-            .map(|v| v == "development")
-            .unwrap_or(false)
-    })
 }
 
 /// One line per failed request, with the whole source chain on it.

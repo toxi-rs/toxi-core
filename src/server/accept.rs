@@ -8,6 +8,8 @@
 
 use std::error::Error as StdError;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use hyper::server::conn::{http1, http2};
 use hyper_util::rt::TokioIo;
@@ -69,6 +71,101 @@ pub(crate) fn bind(addr: SocketAddr, reuseport: bool) -> Result<TcpListener> {
     Ok(socket.listen(1024)?)
 }
 
+/// Whether this platform has SO_REUSEPORT at all.
+pub(crate) const fn reuseport_supported() -> bool {
+    cfg!(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))
+}
+
+/// Whether a live socket already holds this address.
+///
+/// SO_REUSEPORT means a bind can no longer tell you that, and that signal is
+/// worth keeping: a stale process still answering on the port is the one
+/// thing a successful bind now hides. SO_REUSEADDR alone is refused by a
+/// live listener but not by a socket in TIME_WAIT, which is exactly the
+/// distinction wanted. Startup only.
+pub(crate) fn port_already_held(addr: SocketAddr) -> bool {
+    match bind(addr, false) {
+        Ok(listener) => {
+            drop(listener);
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+/// Milliseconds since the first call, never zero.
+fn since_start() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// A log line that cannot flood.
+///
+/// EMFILE arrives thousands of times a second, and the log is where you go
+/// to find out why. 347 identical ERROR lines in a few seconds is the
+/// incident report burying the incident.
+pub(crate) struct LogThrottle {
+    last: AtomicU64,
+    skipped: AtomicU64,
+}
+
+impl LogThrottle {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+        }
+    }
+
+    /// `Some(dropped)` when this line should be written, with the number
+    /// suppressed since the last one. `None` to stay quiet.
+    pub(crate) fn allow(&self, every: Duration) -> Option<u64> {
+        let now = since_start();
+        let last = self.last.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < every.as_millis() as u64 {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if self
+            .last
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            // somebody else took this window
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(self.skipped.swap(0, Ordering::Relaxed))
+    }
+}
+
+/// Shared across every accept loop in the process, which is the point: the
+/// descriptor table they are running out of is shared too.
+pub(crate) static EMFILE_LOG: LogThrottle = LogThrottle::new();
+
+/// How often an out-of-descriptors line is allowed through.
+pub(crate) const EMFILE_EVERY: Duration = Duration::from_secs(1);
+
+/// One throttled line for an accept that found no descriptors.
+pub(crate) fn report_out_of_descriptors(e: &std::io::Error) {
+    if let Some(dropped) = EMFILE_LOG.allow(EMFILE_EVERY) {
+        if dropped > 0 {
+            log::error!("accept: out of file descriptors, pausing 100ms ({e}) [{dropped} more suppressed]");
+        } else {
+            log::error!("accept: out of file descriptors, pausing 100ms ({e})");
+        }
+    }
+}
+
+/// `sleep_until`, but it never resolves when there is no deadline, so it is
+/// safe to leave in a `select!` arm that is sometimes disabled.
+pub(crate) async fn sleep_until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// How many workers to run when nothing says otherwise.
 pub(crate) fn default_workers() -> usize {
     // Only worth it where SO_REUSEPORT exists; elsewhere one accept loop on a
@@ -106,16 +203,36 @@ pub(crate) fn shutdown_channel() -> watch::Receiver<bool> {
 }
 
 /// Accept until told to stop, then let in-flight requests finish.
+///
+/// The drain is a channel rather than a counter: every connection task holds
+/// a sender clone for its whole life, so once the listener is gone and the
+/// last clone drops, `recv` returns `None` and the loop knows there is
+/// nothing left in flight. `grace` is the point at which whatever is still
+/// running is abandoned.
 pub(crate) async fn accept_loop<S>(
     listener: TcpListener,
     serving: Serving<S>,
     mut shutdown: watch::Receiver<bool>,
+    grace: Duration,
+    drain_delay: Duration,
     announce: bool,
 ) -> Result<()>
 where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
     S::Future: Send + 'static,
 {
+    let (drain, mut drained) = tokio::sync::mpsc::channel::<()>(1);
+
+    // Connections are told to stop from here, not from the process-wide
+    // signal. During a drain delay the listener is still open and what it
+    // accepts has to be served normally, so the two have to be separable.
+    // It also means a connection accepted after the signal still gets told,
+    // which a clone of an already-observed receiver would not.
+    let (conn_tx, conn_rx) = watch::channel(false);
+
+    // Set once the signal arrives and there is a delay to serve out.
+    let mut stop_accepting_at: Option<tokio::time::Instant> = None;
+
     loop {
         tokio::select! {
             result = listener.accept() => {
@@ -131,8 +248,8 @@ where
                         );
                         if out_of_descriptors {
                             // Let in-flight connections hand theirs back.
-                            log::error!("accept: out of file descriptors, pausing 100ms ({e})");
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            report_out_of_descriptors(&e);
+                            tokio::time::sleep(Duration::from_millis(100)).await;
                         } else {
                             log::debug!("accept failed: {e}");
                         }
@@ -151,27 +268,69 @@ where
                     },
                     None => None,
                 };
+                let closing = conn_rx.clone();
+                let token = drain.clone();
                 tokio::task::spawn(async move {
-                    serve_connection(stream, serving).await;
+                    serve_connection(stream, serving, closing).await;
                     drop(permit);
+                    drop(token);
                 });
             }
-            _ = shutdown.changed() => {
-                if announce {
-                    log::info!("No longer accepting new connections. Waiting for in-flight requests...");
+            _ = shutdown.changed(), if stop_accepting_at.is_none() => {
+                if drain_delay.is_zero() {
+                    break;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                // Closing the listener the instant SIGTERM lands is what
+                // turns a rolling restart into refused connections: the
+                // load balancer is still sending work when the socket
+                // goes. Keep accepting, and keep answering the readiness
+                // probe, until it has had time to take this instance out.
                 if announce {
-                    log::info!("Shutdown complete.");
+                    log::info!(
+                        "Shutdown signalled. Still accepting for {drain_delay:?} so callers can be routed away."
+                    );
                 }
-                return Ok(());
+                stop_accepting_at = Some(tokio::time::Instant::now() + drain_delay);
+            }
+            _ = sleep_until(stop_accepting_at), if stop_accepting_at.is_some() => break,
+        }
+    }
+
+    // Nothing new gets in from here. Releasing the listener also releases
+    // the port, so a replacement process can bind while this one drains.
+    drop(listener);
+    drop(drain);
+    let _ = conn_tx.send(true);
+
+    if announce {
+        log::info!("No longer accepting new connections. Waiting for in-flight requests...");
+    }
+
+    // recv resolves with None once every connection task has dropped its
+    // token, which is the real "everything finished".
+    match tokio::time::timeout(grace, drained.recv()).await {
+        Ok(_) => {
+            if announce {
+                log::info!("Shutdown complete.");
+            }
+        }
+        Err(_) => {
+            if announce {
+                log::warn!(
+                    "Shutdown deadline of {:?} reached with requests still in flight, closing them",
+                    grace
+                );
             }
         }
     }
+    Ok(())
 }
 
-async fn serve_connection<S>(stream: TcpStream, serving: Serving<S>)
-where
+async fn serve_connection<S>(
+    stream: TcpStream,
+    serving: Serving<S>,
+    shutdown: watch::Receiver<bool>,
+) where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
     S::Future: Send + 'static,
 {
@@ -186,12 +345,14 @@ where
         HttpVersion::Http1 | HttpVersion::Auto => {
             let mut stream = stream;
             let mut service = serving.service.clone();
+            let closing = shutdown.clone();
             match super::h1::serve(
                 &mut stream,
                 &mut service,
                 serving.max_body_size,
                 serving.body_idle,
                 serving.resolved_cors.as_ref(),
+                closing,
             )
             .await
             {
@@ -200,7 +361,7 @@ where
                 // the socket, or it starts reading midway through a request.
                 Ok(super::h1::Outcome::NotOurProtocol(read)) => {
                     let io = TokioIo::new(super::h1::Rewind::new(read, stream));
-                    serve_with_hyper(io, serving).await;
+                    serve_with_hyper(io, serving, shutdown).await;
                     return;
                 }
                 Err(e) => {
@@ -213,7 +374,7 @@ where
     };
 
     let io = TokioIo::new(stream);
-    serve_with_hyper(io, serving).await;
+    serve_with_hyper(io, serving, shutdown).await;
 }
 
 // Flow-control credit, not buffers: this bounds how much a peer may have
@@ -235,8 +396,15 @@ fn tune_h2(builder: &mut http2::Builder<TokioExecutor>) -> &mut http2::Builder<T
 }
 
 /// hyper serves HTTP/2, upgrades, and everything when the h1 feature is off.
-async fn serve_with_hyper<S, I>(io: TokioIo<I>, serving: Serving<S>)
-where
+///
+/// On shutdown each connection is told to finish what it is doing and stop:
+/// hyper sends GOAWAY or closes after the current response rather than
+/// having the socket pulled out from under a half-written reply.
+async fn serve_with_hyper<S, I>(
+    io: TokioIo<I>,
+    serving: Serving<S>,
+    mut shutdown: watch::Receiver<bool>,
+) where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
     S::Future: Send + 'static,
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -250,7 +418,7 @@ where
 
     let result: std::result::Result<(), Box<dyn StdError + Send + Sync>> = match http_version {
         HttpVersion::Http1 => {
-            http1::Builder::new()
+            let conn = http1::Builder::new()
                 // Caps worst-case read buffering; bodies stream regardless, so
                 // JSON workloads are unaffected while 500-connection bursts
                 // cannot each pin 400 KB.
@@ -258,18 +426,31 @@ where
                 // Reaps connections idle past the header timeout, so keep-alive
                 // counts cannot accumulate without bound.
                 .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(std::time::Duration::from_secs(75))
+                .header_read_timeout(Duration::from_secs(75))
                 .serve_connection(io, hyper_service)
-                .with_upgrades()
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn StdError + Send + Sync>)
+                .with_upgrades();
+            tokio::pin!(conn);
+            tokio::select! {
+                outcome = conn.as_mut() => outcome,
+                _ = shutdown.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            }
+            .map_err(|e| Box::new(e) as Box<dyn StdError + Send + Sync>)
         }
         HttpVersion::Http2 => {
             let mut builder = http2::Builder::new(TokioExecutor);
-            tune_h2(&mut builder)
-                .serve_connection(io, hyper_service)
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn StdError + Send + Sync>)
+            let conn = tune_h2(&mut builder).serve_connection(io, hyper_service);
+            tokio::pin!(conn);
+            tokio::select! {
+                outcome = conn.as_mut() => outcome,
+                _ = shutdown.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            }
+            .map_err(|e| Box::new(e) as Box<dyn StdError + Send + Sync>)
         }
         HttpVersion::Auto => {
             let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor);
@@ -281,9 +462,17 @@ where
                 .initial_stream_window_size(H2_STREAM_WINDOW)
                 .initial_connection_window_size(H2_CONNECTION_WINDOW)
                 .timer(hyper_util::rt::TokioTimer::new())
-                .keep_alive_interval(std::time::Duration::from_secs(30))
-                .keep_alive_timeout(std::time::Duration::from_secs(20));
-            builder.serve_connection_with_upgrades(io, hyper_service).await
+                .keep_alive_interval(Duration::from_secs(30))
+                .keep_alive_timeout(Duration::from_secs(20));
+            let conn = builder.serve_connection_with_upgrades(io, hyper_service);
+            tokio::pin!(conn);
+            tokio::select! {
+                outcome = conn.as_mut() => outcome,
+                _ = shutdown.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            }
         }
     };
 
@@ -340,6 +529,9 @@ pub(crate) async fn workers<S>(
     serving: Serving<S>,
     count: usize,
     shutdown: watch::Receiver<bool>,
+    grace: Duration,
+    drain_delay: Duration,
+    reuseport: bool,
 ) -> Result<()>
 where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
@@ -347,7 +539,7 @@ where
 {
     // Bind the first listener on this thread so a bad address fails here,
     // where the error can still be returned, rather than inside a worker.
-    let mut first = Some(bind(addr, true)?);
+    let mut first = Some(bind(addr, reuseport)?);
 
     let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<Result<()>>(count);
 
@@ -379,11 +571,11 @@ where
                             std_listener.set_nonblocking(true)?;
                             TcpListener::from_std(std_listener)?
                         }
-                        None => bind(addr, true)?,
+                        None => bind(addr, reuseport)?,
                     };
                     // Only the first worker narrates, or shutdown is logged
                     // once per core.
-                    accept_loop(listener, serving, shutdown, index == 0).await
+                    accept_loop(listener, serving, shutdown, grace, drain_delay, index == 0).await
                 });
                 let _ = done.blocking_send(outcome);
             })
@@ -436,5 +628,242 @@ mod tests {
         let first = bind(addr, false).expect("first listener");
         let shared = first.local_addr().expect("addr");
         assert!(bind(shared, false).is_err(), "SO_REUSEADDR alone must not share a live socket");
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A handler that takes `delay` to answer and records that it did.
+    #[derive(Clone)]
+    struct Slow {
+        delay: Duration,
+        answered: Arc<AtomicBool>,
+    }
+
+    impl Service<ToxiRequest> for Slow {
+        type Response = ToxiResponse;
+        type Error = Error;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::result::Result<ToxiResponse, Error>> + Send>,
+        >;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: ToxiRequest) -> Self::Future {
+            let delay = self.delay;
+            let answered = self.answered.clone();
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                answered.store(true, Ordering::SeqCst);
+                Ok(ToxiResponse::text("done"))
+            })
+        }
+    }
+
+    fn serving(service: Slow) -> Serving<Slow> {
+        Serving {
+            service,
+            cors: None,
+            resolved_cors: None,
+            http_version: HttpVersion::Http1,
+            max_body_size: 1024 * 1024,
+            body_idle: Duration::from_secs(5),
+            permits: None,
+        }
+    }
+
+    /// The whole point of a graceful shutdown: the request that was already
+    /// running gets its answer. A fixed sleep returns while it is still
+    /// going and the client sees a broken pipe.
+    #[tokio::test]
+    async fn an_in_flight_request_is_waited_for() {
+        let answered = Arc::new(AtomicBool::new(false));
+        let listener = bind("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (tx, rx) = watch::channel(false);
+        let loop_handle = tokio::spawn(accept_loop(
+            listener,
+            serving(Slow {
+                // longer than any fixed wait would be
+                delay: Duration::from_millis(3500),
+                answered: answered.clone(),
+            }),
+            rx,
+            Duration::from_secs(20),
+            Duration::ZERO,
+            false,
+        ));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        tx.send(true).unwrap();
+
+        loop_handle.await.unwrap().unwrap();
+        assert!(
+            answered.load(Ordering::SeqCst),
+            "the accept loop stopped while a request was still running"
+        );
+
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 200"), "response was: {text:?}");
+        assert!(text.ends_with("done"), "truncated response: {text:?}");
+    }
+
+    /// Draining is bounded. A handler that never finishes must not hold the
+    /// process open for ever.
+    #[tokio::test]
+    async fn the_drain_gives_up_at_the_deadline() {
+        let listener = bind("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (tx, rx) = watch::channel(false);
+        let loop_handle = tokio::spawn(accept_loop(
+            listener,
+            serving(Slow {
+                delay: Duration::from_secs(60),
+                answered: Arc::new(AtomicBool::new(false)),
+            }),
+            rx,
+            Duration::from_millis(300),
+            Duration::ZERO,
+            false,
+        ));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /stuck HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        tx.send(true).unwrap();
+        loop_handle.await.unwrap().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the deadline was not honoured: waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// An idle keep-alive connection has nothing to finish, so it must not
+    /// hold the drain open until the deadline.
+    #[tokio::test]
+    async fn an_idle_connection_does_not_hold_the_drain() {
+        let listener = bind("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (tx, rx) = watch::channel(false);
+        let loop_handle = tokio::spawn(accept_loop(
+            listener,
+            serving(Slow {
+                delay: Duration::from_millis(1),
+                answered: Arc::new(AtomicBool::new(false)),
+            }),
+            rx,
+            Duration::from_secs(20),
+            Duration::ZERO,
+            false,
+        ));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /quick HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 12];
+        client.read_exact(&mut head).await.unwrap();
+
+        // Connection stays open and goes quiet, as a browser's would.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        tx.send(true).unwrap();
+        loop_handle.await.unwrap().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "an idle connection held the drain for {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A rolling restart signals the process before the load balancer has
+    /// finished routing away from it. Closing the listener at the signal
+    /// turns that window into refused connections, which is a 502 for
+    /// somebody. With a delay the socket stays open long enough to be taken
+    /// out of rotation cleanly.
+    #[tokio::test]
+    async fn a_drain_delay_keeps_accepting_after_the_signal() {
+        let listener = bind("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (tx, rx) = watch::channel(false);
+        let loop_handle = tokio::spawn(accept_loop(
+            listener,
+            serving(Slow {
+                delay: Duration::from_millis(1),
+                answered: Arc::new(AtomicBool::new(false)),
+            }),
+            rx,
+            Duration::from_secs(20),
+            Duration::from_millis(800),
+            false,
+        ));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(true).unwrap();
+
+        // Well after the signal, and well before the delay is up: a health
+        // check arriving here has to be answered, not refused.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut late = TcpStream::connect(addr)
+            .await
+            .expect("connection refused during the drain delay");
+        late.write_all(b"GET /readyz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        late.read_to_end(&mut answer).await.unwrap();
+        let text = String::from_utf8_lossy(&answer);
+        assert!(
+            text.starts_with("HTTP/1.1 200"),
+            "a request accepted during the drain delay was not served: {text:?}"
+        );
+
+        loop_handle.await.unwrap().unwrap();
+
+        // Once the delay is spent the listener is gone for good.
+        assert!(
+            TcpStream::connect(addr).await.is_err(),
+            "the listener outlived the drain delay"
+        );
+    }
+
+    #[test]
+    fn the_emfile_log_throttles() {
+        let throttle = LogThrottle::new();
+        assert!(throttle.allow(Duration::from_secs(60)).is_some());
+        for _ in 0..500 {
+            assert!(throttle.allow(Duration::from_secs(60)).is_none());
+        }
+        // Zero window lets the next one out, carrying the count it swallowed.
+        assert_eq!(throttle.allow(Duration::ZERO), Some(500));
     }
 }

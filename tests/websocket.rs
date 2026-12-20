@@ -223,3 +223,29 @@ async fn test_ws_rejects_non_upgrade_requests() {
 
     assert_eq!(resp.status(), 400);
 }
+
+/// RFC 6455: the Upgrade token is case-insensitive. Real clients and
+/// proxies send "WebSocket", and refusing it is a spec violation.
+#[tokio::test]
+async fn an_upgrade_token_is_case_insensitive() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (addr, _shutdown) = start_server_handle(build_echo_router()).await;
+
+    for token in ["websocket", "WebSocket", "WEBSOCKET", "WebSocket "] {
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET /echo HTTP/1.1\r\nHost: x\r\nUpgrade: {token}\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+
+        let mut head = [0u8; 16];
+        socket.read_exact(&mut head).await.unwrap();
+        let head = String::from_utf8_lossy(&head).to_string();
+        assert!(
+            head.starts_with("HTTP/1.1 101"),
+            "Upgrade: {token:?} was refused with {head:?}"
+        );
+    }
+}

@@ -36,3 +36,5 @@ mod smuggling;
 mod tls;
 #[path = "battletest/emfile.rs"]
 mod emfile;
+#[path = "battletest/errors.rs"]
+mod errors;
