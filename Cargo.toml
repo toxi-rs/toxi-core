@@ -101,3 +101,7 @@ http3 = ["h3", "quinn", "h3-quinn"]
 
 # unary gRPC framing + status trailers over the HTTP/2 server
 grpc = ["dep:prost"]
+
+# AWS Lambda custom runtime. Polls the runtime API and routes the invocation
+# through a Router, so the same handlers serve a function and a server.
+lambda = ["dep:httparse"]

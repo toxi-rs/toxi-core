@@ -101,6 +101,9 @@ pub mod server;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 
+#[cfg(feature = "lambda")]
+pub mod serverless;
+
 /// TLS/HTTPS support and `SecureServer`.
 ///
 /// Provides [`TlsConfig`](tls::TlsConfig) for loading certificates and

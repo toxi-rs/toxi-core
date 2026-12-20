@@ -6,6 +6,10 @@ which remains the full documentation hub.
 
 ## 4.0.0 - 2026-12-18
 
+### Added
+
+- `serverless`, behind the `lambda` feature: an AWS Lambda custom runtime. `serverless::serve(router)` polls the runtime API and routes each invocation through the same `Router` a server uses, so one set of handlers answers API Gateway payload format 2.0, format 1.0, a Function URL and an ALB target. `serverless::serve_events(f)` does the same for the triggers that carry no HTTP: SQS, EventBridge, a schedule. `serverless::in_lambda()` says which world the process is in. The runtime API client is about two hundred lines of HTTP/1.1 over tokio with a kept-warm connection, so the feature adds no dependency that was not already in the tree. Set-Cookie is carried in the v2 `cookies` list rather than folded into one header, binary bodies go out base64 by content type, a reply over Lambda's 6 MB limit is refused rather than truncated, and a handler error becomes a status code while a runtime failure becomes a function error.
+
 ### Fixed
 
 - `Server::listen_h3` panicked a worker thread instead of reporting anything when the HTTP/1.1 half of the listener could not bind, and did it again on every `accept()` error, which is reachable with EMFILE. It was the one accept loop the earlier round of this fix did not reach, because it sits behind the `http3` feature. Reproduced by starting a second instance on a port the first still held: `thread 'tokio-rt-worker' panicked at src/server/mod.rs:264`, the TCP half silently gone, the process still up and looking healthy.
