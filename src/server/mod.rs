@@ -11,6 +11,12 @@ use tower_service::Service;
 // No default WS interception here, route handlers (agent, sandbox terminal, etc.)
 // receive the OnUpgrade future from hyper's request extensions.
 
+/// How long a shutdown waits for in-flight requests by default.
+///
+/// Matches Kubernetes' default terminationGracePeriodSeconds, so the pod is
+/// not killed partway through the drain it was asked to do.
+pub const DEFAULT_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// HTTP protocol version for the server.
 #[derive(Debug, Clone, Copy, Default)]
 pub enum HttpVersion {
@@ -75,6 +81,9 @@ pub struct Server<S> {
     body_idle: std::time::Duration,
     workers: Option<usize>,
     max_connections: Option<usize>,
+    reuse_port: bool,
+    shutdown_grace: std::time::Duration,
+    drain_delay: std::time::Duration,
 }
 
 impl<S> Server<S>
@@ -97,6 +106,9 @@ where
             max_body_size: 10 * 1024 * 1024, // 10 MB
             body_idle: std::time::Duration::from_secs(30),
             workers: None,
+            reuse_port: true,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            drain_delay: std::time::Duration::ZERO,
         }
     }
 
@@ -167,6 +179,49 @@ where
         self
     }
 
+    /// Share the listening address with other sockets through SO_REUSEPORT.
+    ///
+    /// On by default. It is what lets the per-core workers each hold their
+    /// own listener, and it is what lets a restarting process bind while the
+    /// one it replaces is still draining.
+    ///
+    /// Turning it off makes a bind fail loudly when something else already
+    /// holds the port, which is worth having if a stale process answering
+    /// requests would be worse than a failed start. Toxi logs that case
+    /// either way.
+    pub fn reuse_port(mut self, share: bool) -> Self {
+        self.reuse_port = share;
+        self
+    }
+
+    /// Keep accepting for this long after the shutdown signal, before the
+    /// listener closes and the drain begins.
+    ///
+    /// Behind a load balancer this is the difference between a clean rolling
+    /// restart and a handful of refused connections: the signal and the
+    /// endpoint being taken out of rotation do not happen at the same
+    /// instant, and whatever arrives in between has to land somewhere. A
+    /// readiness endpoint that starts failing on the signal, plus a delay
+    /// here longer than the probe interval, is the pair that works.
+    ///
+    /// Zero by default, which closes the listener as soon as the signal
+    /// arrives.
+    pub fn drain_delay(mut self, delay: std::time::Duration) -> Self {
+        self.drain_delay = delay;
+        self
+    }
+
+    /// How long a shutdown waits for in-flight requests before closing them.
+    ///
+    /// Once the listener has closed, every live connection is told to finish
+    /// its current exchange and stop. Whatever is still running when this
+    /// elapses is dropped. Default is 30 seconds, which is also Kubernetes'
+    /// default termination grace period.
+    pub fn shutdown_timeout(mut self, grace: std::time::Duration) -> Self {
+        self.shutdown_grace = grace;
+        self
+    }
+
     /// Set the HTTP version to serve.
     ///
     /// - `HttpVersion::Http1`: HTTP/1.1 only (default)
@@ -214,6 +269,20 @@ where
         };
 
         let count = self.workers.unwrap_or_else(accept::default_workers).max(1);
+        let reuse_port = self.reuse_port && accept::reuseport_supported();
+        let grace = self.shutdown_grace;
+        let drain_delay = self.drain_delay;
+
+        // A successful bind no longer proves the port was free, so say so
+        // when it was not. A stale process still answering is the thing
+        // SO_REUSEPORT hides, and it is the thing worth knowing about.
+        if reuse_port && accept::port_already_held(addr) {
+            log::warn!(
+                "{addr} is already held by another socket; binding anyway through SO_REUSEPORT. \
+                 Both processes will be given connections until the other one exits."
+            );
+        }
+
         let shutdown = accept::shutdown_channel();
         let serving = Serving {
             service: self.service,
@@ -232,12 +301,16 @@ where
 
         if count > 1 {
             log::info!("Listening on http://{addr} ({version_str}, {count} workers)");
-            return accept::workers(addr, serving, count, shutdown).await;
+            return accept::workers(addr, serving, count, shutdown, grace, drain_delay, reuse_port)
+                .await;
         }
 
         log::info!("Listening on http://{addr} ({version_str})");
-        let listener = accept::bind(addr, false)?;
-        accept::accept_loop(listener, serving, shutdown, true).await
+        // One worker gets SO_REUSEPORT too. Without it a single-core host,
+        // which is where available_parallelism lands on one vCPU, cannot
+        // rebind while the process it replaces is still letting go.
+        let listener = accept::bind(addr, reuse_port)?;
+        accept::accept_loop(listener, serving, shutdown, grace, drain_delay, true).await
     }
 
     /// Listen with both HTTP/1.1 and HTTP/3 support
@@ -283,7 +356,7 @@ where
                             Some(code) if code == 24 || code == 23
                         );
                         if out_of_descriptors {
-                            log::error!("accept: out of file descriptors, pausing 100ms ({e})");
+                            accept::report_out_of_descriptors(&e);
                             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         } else {
                             log::debug!("accept failed: {e}");
@@ -355,4 +428,103 @@ fn configured_addr() -> Result<SocketAddr> {
     let config = toxi_config::Config::load()
         .map_err(|e| Error::InternalServerError(format!("config: {e}")))?;
     format!("{}:{}", config.server.host, config.server.port).listen_addr()
+}
+
+#[cfg(test)]
+mod reuseport_tests {
+    use super::*;
+
+    #[derive(Clone)]
+    struct Hello;
+
+    impl Service<ToxiRequest> for Hello {
+        type Response = ToxiResponse;
+        type Error = Error;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::result::Result<ToxiResponse, Error>> + Send>,
+        >;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: ToxiRequest) -> Self::Future {
+            Box::pin(async move { Ok(ToxiResponse::text("hi")) })
+        }
+    }
+
+    fn a_free_port() -> SocketAddr {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap()
+    }
+
+    /// A single-vCPU host gets `workers(1)` without asking for it, and that
+    /// is the configuration a rolling restart has to survive. If the live
+    /// listener does not carry SO_REUSEPORT, the replacement cannot bind.
+    #[tokio::test]
+    async fn one_worker_still_shares_the_port() {
+        if !accept::reuseport_supported() {
+            return;
+        }
+        let addr = a_free_port();
+        let server = tokio::spawn(async move {
+            let _ = Server::new(Hello).workers(1).listen(addr).await;
+        });
+
+        // Wait for it to be answering before testing the bind.
+        let mut up = false;
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(up, "the server never came up on {addr}");
+
+        let replacement = accept::bind(addr, true);
+        server.abort();
+        assert!(
+            replacement.is_ok(),
+            "a replacement process cannot bind {addr} while workers(1) holds it: {:?}",
+            replacement.err()
+        );
+    }
+
+    /// The opt-out has to actually opt out, or the loud-failure case is
+    /// gone for the people who want it.
+    #[tokio::test]
+    async fn reuse_port_off_keeps_the_bind_exclusive() {
+        let addr = a_free_port();
+        let server = tokio::spawn(async move {
+            let _ = Server::new(Hello)
+                .workers(1)
+                .reuse_port(false)
+                .listen(addr)
+                .await;
+        });
+
+        let mut up = false;
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(up, "the server never came up on {addr}");
+
+        let second = accept::bind(addr, true);
+        server.abort();
+        assert!(second.is_err(), "reuse_port(false) still shared {addr}");
+    }
+
+    #[test]
+    fn sharing_the_port_is_the_default() {
+        assert!(Server::new(Hello).reuse_port);
+        assert_eq!(Server::new(Hello).shutdown_grace, DEFAULT_SHUTDOWN_GRACE);
+    }
 }
