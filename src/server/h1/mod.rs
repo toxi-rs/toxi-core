@@ -12,6 +12,10 @@
 //! Request bodies are buffered rather than streamed - see `io::read_body` for
 //! why - so a handler that wants to process a multi-gigabyte upload a chunk at
 //! a time should stay on hyper for now.
+//!
+//! Response bodies are not. A handler that hands back bytes gets one write
+//! with a content-length; one that hands back a stream gets chunked framing,
+//! with the head on the wire before the first frame is asked for.
 
 mod io;
 mod rewind;
@@ -46,6 +50,12 @@ const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
 
 /// What the connection loop decided to do with a connection.
 pub(crate) use rewind::Rewind;
+
+/// A response body is either already bytes or still being produced.
+enum Payload {
+    Buffered(bytes::Bytes),
+    Streaming(Body),
+}
 
 pub(crate) enum Outcome {
     /// Served to completion.
@@ -135,6 +145,9 @@ where
 
         let head_only = parsed.method == http::Method::HEAD;
         let mut keep_alive = parsed.keep_alive;
+        // Chunked framing is HTTP/1.1 and later. A 1.0 peer would read the
+        // chunk headers as body.
+        let chunked = parsed.version >= http::Version::HTTP_11;
 
         // Drop the head; what is left is the start of the body.
         {
@@ -184,18 +197,26 @@ where
         let method = request.method().clone();
         let uri = request.uri().clone();
 
-        let (status, mut headers, bytes) = match service.call(request).await {
+        let (status, mut headers, payload) = match service.call(request).await {
             Ok(response) => {
                 let (parts, body) = response.0.into_parts();
-                let bytes = collect(body).await;
-                (parts.status, parts.headers, bytes)
+                // Bytes already in hand go out in one write with a length,
+                // which is nearly every response. A body that is still
+                // being produced is framed as it arrives instead, so a
+                // handler that sends and then waits reaches the client.
+                let payload = match &body {
+                    Body::Empty | Body::Full(_) => Payload::Buffered(collect(body).await),
+                    _ => Payload::Streaming(body),
+                };
+                (parts.status, parts.headers, payload)
             }
             Err(error) => {
                 crate::server::adapter::log_failure(&method, &uri, &error);
                 if error.is_server_error() {
                     keep_alive = false;
                 }
-                render_error(&error)
+                let (status, headers, bytes) = render_error(&error);
+                (status, headers, Payload::Buffered(bytes))
             }
         };
 
@@ -205,16 +226,36 @@ where
             cors.apply(&mut headers);
         }
 
-        io::write_response(
-            socket,
-            &mut write,
-            status,
-            &headers,
-            &bytes,
-            keep_alive,
-            head_only,
-        )
-        .await?;
+        let written = match payload {
+            Payload::Buffered(bytes) => {
+                io::write_response(
+                    socket,
+                    &mut write,
+                    status,
+                    &headers,
+                    &bytes,
+                    keep_alive,
+                    head_only,
+                )
+                .await?;
+                bytes.len()
+            }
+            Payload::Streaming(body) => {
+                let reusable = io::write_streaming_response(
+                    socket,
+                    &mut write,
+                    status,
+                    &headers,
+                    body,
+                    keep_alive,
+                    head_only,
+                    chunked,
+                )
+                .await?;
+                keep_alive = reusable;
+                0
+            }
+        };
 
         // The response is out. A shutdown that arrived while it was being
         // written is honoured now, with the client answered rather than cut
@@ -226,7 +267,7 @@ where
         // A connection that keeps sending large requests keeps its buffers:
         // reallocating between them costs far more than holding them.
         let oversized = read.capacity() > BUFFER_HIGH_WATER || write.capacity() > BUFFER_HIGH_WATER;
-        let was_small = bytes.len() <= BUFFER_HIGH_WATER;
+        let was_small = written <= BUFFER_HIGH_WATER;
         small_runs = if oversized && was_small {
             small_runs.saturating_add(1)
         } else {

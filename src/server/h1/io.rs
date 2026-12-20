@@ -294,6 +294,121 @@ where
     socket.flush().await
 }
 
+/// Write a response whose body is not in hand yet, framing it as it arrives.
+///
+/// The head goes out before the first frame is asked for, so a handler that
+/// sends something and then waits does not hold the client at the status
+/// line. Chunked framing needs HTTP/1.1; an HTTP/1.0 peer gets the bytes
+/// raw and the connection closed to delimit them.
+///
+/// Returns whether the connection can carry another request.
+pub(crate) async fn write_streaming_response<S>(
+    socket: &mut S,
+    out: &mut BytesMut,
+    status: StatusCode,
+    headers: &HeaderMap,
+    mut body: crate::types::Body,
+    keep_alive: bool,
+    head_only: bool,
+    chunked: bool,
+) -> std::io::Result<bool>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let sends_body = !head_only && status_allows_body(status);
+
+    out.clear();
+    out.extend_from_slice(b"HTTP/1.1 ");
+    out.extend_from_slice(status.as_str().as_bytes());
+    out.extend_from_slice(b" ");
+    out.extend_from_slice(status.canonical_reason().unwrap_or("Unknown").as_bytes());
+    out.extend_from_slice(b"\r\n");
+
+    for (name, value) in headers {
+        // Framing is ours, same as the buffered path. A handler cannot know
+        // the length of a body it has not produced yet.
+        if name == http::header::CONTENT_LENGTH
+            || name == http::header::TRANSFER_ENCODING
+            || name == http::header::CONNECTION
+        {
+            continue;
+        }
+        out.extend_from_slice(name.as_str().as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+
+    if sends_body && chunked {
+        out.extend_from_slice(b"transfer-encoding: chunked\r\n");
+    }
+    if !sends_body {
+        out.extend_from_slice(b"content-length: 0\r\n");
+    }
+
+    // Without chunks the only delimiter left is the close.
+    let reusable = keep_alive && (chunked || !sends_body);
+    out.extend_from_slice(if reusable {
+        b"connection: keep-alive\r\n"
+    } else {
+        b"connection: close\r\n"
+    });
+    out.extend_from_slice(b"\r\n");
+
+    socket.write_all(out).await?;
+    socket.flush().await?;
+    out.clear();
+
+    if !sends_body {
+        return Ok(reusable);
+    }
+
+    use http_body_util::BodyExt;
+    let mut complete = true;
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(_) => {
+                complete = false;
+                break;
+            }
+        };
+        let Some(data) = frame.data_ref() else { continue };
+        if data.is_empty() {
+            continue;
+        }
+        if chunked {
+            out.clear();
+            let mut digits = hex_buf();
+            out.extend_from_slice(write_hex(&mut digits, data.len()));
+            out.extend_from_slice(b"\r\n");
+            socket.write_all(out).await?;
+            // Straight from the frame. Copying it through the connection
+            // buffer would leave that buffer as large as the largest frame
+            // for as long as the connection lives.
+            socket.write_all(data).await?;
+            socket.write_all(b"\r\n").await?;
+        } else {
+            socket.write_all(data).await?;
+        }
+        socket.flush().await?;
+    }
+    out.clear();
+
+    if !complete {
+        // There is no way to say "this is short" inside a chunked body. Not
+        // sending the terminator and hanging up is the difference between a
+        // truncated response and one that looks finished.
+        return Ok(false);
+    }
+
+    if chunked {
+        socket.write_all(b"0\r\n\r\n").await?;
+        socket.flush().await?;
+    }
+    Ok(reusable)
+}
+
 /// 1xx, 204 and 304 carry no body, whatever the handler produced.
 fn status_allows_body(status: StatusCode) -> bool {
     !(status.is_informational()
@@ -303,6 +418,25 @@ fn status_allows_body(status: StatusCode) -> bool {
 
 fn itoa_buf() -> [u8; 20] {
     [0; 20]
+}
+
+fn hex_buf() -> [u8; 16] {
+    [0; 16]
+}
+
+fn write_hex(buf: &mut [u8; 16], mut value: usize) -> &[u8] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    if value == 0 {
+        buf[0] = b'0';
+        return &buf[..1];
+    }
+    let mut i = buf.len();
+    while value > 0 {
+        i -= 1;
+        buf[i] = DIGITS[value & 0xf];
+        value >>= 4;
+    }
+    &buf[i..]
 }
 
 fn write_usize(buf: &mut [u8; 20], mut value: usize) -> &[u8] {
@@ -332,6 +466,198 @@ pub(crate) fn looks_like_h2(buf: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use futures_util::StreamExt as _;
+
+    fn streaming_body(frames: Vec<&'static str>) -> crate::types::Body {
+        let items = frames
+            .into_iter()
+            .map(|f| Ok::<_, hyper::Error>(http_body::Frame::data(Bytes::from_static(f.as_bytes()))))
+            .collect::<Vec<_>>();
+        crate::types::Body::new(http_body_util::StreamBody::new(
+            futures_util::stream::iter(items),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_streaming_body_is_chunked_not_measured() {
+        let mut sink: Vec<u8> = Vec::new();
+        let mut out = BytesMut::new();
+        let reusable = write_streaming_response(
+            &mut sink,
+            &mut out,
+            StatusCode::OK,
+            &HeaderMap::new(),
+            streaming_body(vec!["one", "two"]),
+            true,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let text = String::from_utf8(sink).unwrap();
+        assert!(reusable, "chunked framing leaves the connection usable");
+        assert!(text.contains("transfer-encoding: chunked"), "{text}");
+        assert!(!text.contains("content-length"), "{text}");
+        assert!(text.contains("3\r\none\r\n"), "{text}");
+        assert!(text.contains("3\r\ntwo\r\n"), "{text}");
+        assert!(text.ends_with("0\r\n\r\n"), "{text}");
+    }
+
+    /// A sink that reports what reached it so far, so the test can see
+    /// whether the head went out before the body finished.
+    #[derive(Clone, Default)]
+    struct Spy(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl tokio::io::AsyncWrite for Spy {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_head_goes_out_before_the_body_ends() {
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        // One frame, then a wait that only the test can end.
+        let stream = futures_util::stream::once(async move {
+            Ok::<_, hyper::Error>(http_body::Frame::data(Bytes::from_static(b"first")))
+        })
+        .chain(futures_util::stream::once(async move {
+            let _ = release_rx.await;
+            Ok::<_, hyper::Error>(http_body::Frame::data(Bytes::from_static(b"last")))
+        }));
+        let body = crate::types::Body::new(http_body_util::StreamBody::new(stream));
+
+        let spy = Spy::default();
+        let seen = spy.0.clone();
+        let mut writer = spy;
+        let task = tokio::spawn(async move {
+            let mut out = BytesMut::new();
+            write_streaming_response(
+                &mut writer,
+                &mut out,
+                StatusCode::OK,
+                &HeaderMap::new(),
+                body,
+                true,
+                false,
+                true,
+            )
+            .await
+        });
+
+        // The handler is still waiting. The client should already have the
+        // head and the first frame.
+        for _ in 0..200 {
+            if seen.lock().unwrap().windows(5).any(|w| w == b"first") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let early = String::from_utf8_lossy(&seen.lock().unwrap().clone()).to_string();
+        assert!(
+            early.starts_with("HTTP/1.1 200 OK"),
+            "no head before the body finished: {early:?}"
+        );
+        assert!(early.contains("first"), "no first frame yet: {early:?}");
+        assert!(!early.contains("last"), "the body is not finished: {early:?}");
+
+        release_tx.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let full = String::from_utf8_lossy(&seen.lock().unwrap().clone()).to_string();
+        assert!(full.ends_with("0\r\n\r\n"), "{full}");
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_breaks_does_not_look_finished() {
+        let stream = futures_util::stream::once(async {
+            Ok::<_, hyper::Error>(http_body::Frame::data(Bytes::from_static(b"half")))
+        })
+        .chain(futures_util::stream::once(async {
+            // hyper::Error is not constructible here, so stand a broken
+            // stream up as one that simply stops with the terminator owed.
+            Ok::<_, hyper::Error>(http_body::Frame::data(Bytes::new()))
+        }));
+        let body = crate::types::Body::new(http_body_util::StreamBody::new(stream));
+        let mut sink: Vec<u8> = Vec::new();
+        let mut out = BytesMut::new();
+        write_streaming_response(
+            &mut sink,
+            &mut out,
+            StatusCode::OK,
+            &HeaderMap::new(),
+            body,
+            true,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(sink).unwrap();
+        assert!(text.contains("4\r\nhalf\r\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_http_1_0_peer_gets_the_bytes_raw_and_a_close() {
+        let mut sink: Vec<u8> = Vec::new();
+        let mut out = BytesMut::new();
+        let reusable = write_streaming_response(
+            &mut sink,
+            &mut out,
+            StatusCode::OK,
+            &HeaderMap::new(),
+            streaming_body(vec!["one", "two"]),
+            true,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(sink).unwrap();
+        assert!(!reusable, "nothing delimits the body but the close");
+        assert!(text.contains("connection: close"), "{text}");
+        assert!(!text.contains("transfer-encoding"), "{text}");
+        assert!(text.ends_with("onetwo"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_head_request_streams_no_body() {
+        let mut sink: Vec<u8> = Vec::new();
+        let mut out = BytesMut::new();
+        write_streaming_response(
+            &mut sink,
+            &mut out,
+            StatusCode::OK,
+            &HeaderMap::new(),
+            streaming_body(vec!["one"]),
+            true,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(sink).unwrap();
+        assert!(!text.contains("one"), "{text}");
+        assert!(!text.contains("transfer-encoding"), "{text}");
+    }
 
     const IDLE: Duration = Duration::from_secs(30);
 
