@@ -117,14 +117,16 @@ impl From<ClientError> for Error {
             // downstream's, and it should not read as a dependency outage.
             ClientError::Request(_) => Error::InternalServerError(e.to_string()),
             ClientError::Decode { .. } => Error::InternalServerError(e.to_string()),
-            ClientError::Status { status, .. } => {
-                let status = *status;
-                if status.is_client_error() {
-                    Error::BadRequest(e.to_string())
-                } else {
-                    Error::ServiceUnavailable(e.to_string())
-                }
+            // A status from a dependency is not this service's status to
+            // pass on. A 4xx from it means this process called it wrong,
+            // which is a bug here and not something the caller did, and the
+            // message names an internal host, so it goes in the log and the
+            // caller gets a 500. A handler that knows better matches on
+            // ClientError::Status and decides for itself.
+            ClientError::Status { status, .. } if status.is_server_error() => {
+                Error::ServiceUnavailable(e.to_string())
             }
+            ClientError::Status { .. } => Error::InternalServerError(e.to_string()),
             _ => Error::ServiceUnavailable(e.to_string()),
         }
     }
@@ -191,6 +193,34 @@ mod tests {
         };
         assert!(t.is_timeout());
         assert!(!t.is_connect());
+    }
+
+    #[test]
+    fn a_downstream_status_does_not_become_the_callers_status_or_leak_its_url() {
+        use crate::error::client_message;
+
+        let e: Error = ClientError::Status {
+            url: "http://orders.internal:9913/orders?sku=missing".into(),
+            status: StatusCode::NOT_FOUND,
+        }
+        .into();
+        // Not a 404 and not a 400: the caller did nothing wrong.
+        assert_eq!(e.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        // And production does not hand them the internal host.
+        std::env::remove_var("TOXI_ENV");
+        assert!(
+            !client_message(&e).contains("orders.internal"),
+            "{}",
+            client_message(&e)
+        );
+
+        let e: Error = ClientError::Status {
+            url: "http://orders.internal:9913/orders".into(),
+            status: StatusCode::BAD_GATEWAY,
+        }
+        .into();
+        assert_eq!(e.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!client_message(&e).contains("orders.internal"));
     }
 
     #[test]
