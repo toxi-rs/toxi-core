@@ -16,9 +16,9 @@ const MAX_CHUNK_LINE: usize = 32;
 /// which it never has to.
 const MAX_TRAILERS: usize = 8 * 1024;
 
-/// Why a body could not be read.
+/// Why a request body could not be read.
 #[derive(Debug)]
-pub(crate) enum BodyError {
+pub(crate) enum ReadError {
     Io(std::io::Error),
     /// Chunked encoding that does not decode.
     Malformed,
@@ -30,9 +30,9 @@ pub(crate) enum BodyError {
     TimedOut,
 }
 
-impl From<std::io::Error> for BodyError {
+impl From<std::io::Error> for ReadError {
     fn from(e: std::io::Error) -> Self {
-        BodyError::Io(e)
+        ReadError::Io(e)
     }
 }
 
@@ -41,7 +41,7 @@ impl From<std::io::Error> for BodyError {
 ///
 /// The read is polled once before any timer exists: data that is already
 /// there costs no timer registration, only a read that would block does.
-async fn fill<S>(socket: &mut S, buf: &mut BytesMut, idle: Duration) -> Result<(), BodyError>
+async fn fill<S>(socket: &mut S, buf: &mut BytesMut, idle: Duration) -> Result<(), ReadError>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
@@ -55,12 +55,12 @@ where
         Poll::Ready(done) => done,
         Poll::Pending => match tokio::time::timeout(idle, read).await {
             Ok(done) => done,
-            Err(_) => return Err(BodyError::TimedOut),
+            Err(_) => return Err(ReadError::TimedOut),
         },
     };
     match result {
         Err(e) => Err(e.into()),
-        Ok(0) if buf.len() == before => Err(BodyError::Incomplete),
+        Ok(0) if buf.len() == before => Err(ReadError::Incomplete),
         Ok(_) => Ok(()),
     }
 }
@@ -76,7 +76,7 @@ pub(crate) async fn read_body<S>(
     framing: Framing,
     limit: usize,
     idle: Duration,
-) -> Result<Bytes, BodyError>
+) -> Result<Bytes, ReadError>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
@@ -84,7 +84,7 @@ where
         Framing::None => Ok(Bytes::new()),
         Framing::Length(len) => {
             if limit > 0 && len > limit {
-                return Err(BodyError::TooLarge);
+                return Err(ReadError::TooLarge);
             }
             while buf.len() < len {
                 fill(socket, buf, idle).await?;
@@ -100,7 +100,7 @@ async fn read_chunked<S>(
     buf: &mut BytesMut,
     limit: usize,
     idle: Duration,
-) -> Result<Bytes, BodyError>
+) -> Result<Bytes, ReadError>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
@@ -113,7 +113,7 @@ where
                 break i;
             }
             if buf.len() > MAX_CHUNK_LINE {
-                return Err(BodyError::Malformed);
+                return Err(ReadError::Malformed);
             }
             fill(socket, buf, idle).await?;
         };
@@ -121,13 +121,13 @@ where
         // The loop above only bounds a line it is still waiting for. A line
         // that arrived whole, extension and all, is measured here.
         if line_end > MAX_CHUNK_LINE {
-            return Err(BodyError::Malformed);
+            return Err(ReadError::Malformed);
         }
 
         let line = &buf[..line_end];
         // A chunk extension after ';' is allowed and ignored.
         let size_text = line.split(|b| *b == b';').next().unwrap_or(line);
-        let size = chunk_size(size_text).ok_or(BodyError::Malformed)?;
+        let size = chunk_size(size_text).ok_or(ReadError::Malformed)?;
         buf.advance_past(line_end + 2);
 
         if size == 0 {
@@ -142,13 +142,13 @@ where
                     // Everything but a trailing CR has been looked at.
                     searched = buf.len().saturating_sub(1);
                     if buf.len() > MAX_TRAILERS {
-                        return Err(BodyError::Malformed);
+                        return Err(ReadError::Malformed);
                     }
                     fill(socket, buf, idle).await?;
                 };
                 trailer_bytes = trailer_bytes.saturating_add(end + 2);
                 if trailer_bytes > MAX_TRAILERS {
-                    return Err(BodyError::Malformed);
+                    return Err(ReadError::Malformed);
                 }
                 buf.advance_past(end + 2);
                 if end == 0 {
@@ -160,13 +160,13 @@ where
 
         // ffffffffffffffff wraps both the limit test and `size + 2`.
         let Some(total) = body.len().checked_add(size) else {
-            return Err(BodyError::TooLarge);
+            return Err(ReadError::TooLarge);
         };
         if limit > 0 && total > limit {
-            return Err(BodyError::TooLarge);
+            return Err(ReadError::TooLarge);
         }
         let Some(need) = size.checked_add(2) else {
-            return Err(BodyError::Malformed);
+            return Err(ReadError::Malformed);
         };
 
         while buf.len() < need {
@@ -174,7 +174,7 @@ where
         }
         body.extend_from_slice(&buf[..size]);
         if &buf[size..size + 2] != b"\r\n" {
-            return Err(BodyError::Malformed);
+            return Err(ReadError::Malformed);
         }
         buf.advance_past(size + 2);
     }
@@ -588,18 +588,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_stream_that_breaks_does_not_look_finished() {
-        let stream = futures_util::stream::once(async {
-            Ok::<_, hyper::Error>(http_body::Frame::data(Bytes::from_static(b"half")))
-        })
-        .chain(futures_util::stream::once(async {
-            // hyper::Error is not constructible here, so stand a broken
-            // stream up as one that simply stops with the terminator owed.
-            Ok::<_, hyper::Error>(http_body::Frame::data(Bytes::new()))
-        }));
-        let body = crate::types::Body::new(http_body_util::StreamBody::new(stream));
+        let (tx, body) = crate::types::Body::channel();
+        tokio::spawn(async move {
+            tx.send(Bytes::from_static(b"half")).await.unwrap();
+            tx.abort(crate::types::BodyError::new("the export cursor died"))
+                .await;
+        });
         let mut sink: Vec<u8> = Vec::new();
         let mut out = BytesMut::new();
-        write_streaming_response(
+        let reusable = write_streaming_response(
             &mut sink,
             &mut out,
             StatusCode::OK,
@@ -613,6 +610,35 @@ mod tests {
         .unwrap();
         let text = String::from_utf8(sink).unwrap();
         assert!(text.contains("4\r\nhalf\r\n"), "{text}");
+        // The terminator is what says "complete". Withholding it, and the
+        // connection, is the only way HTTP/1.1 has of saying "short".
+        assert!(!text.contains("0\r\n\r\n"), "terminator was sent: {text}");
+        assert!(!reusable, "connection offered for reuse after a failed body");
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_cleanly_gets_its_terminator() {
+        let (tx, body) = crate::types::Body::channel();
+        tokio::spawn(async move {
+            tx.send(Bytes::from_static(b"half")).await.unwrap();
+        });
+        let mut sink: Vec<u8> = Vec::new();
+        let mut out = BytesMut::new();
+        let reusable = write_streaming_response(
+            &mut sink,
+            &mut out,
+            StatusCode::OK,
+            &HeaderMap::new(),
+            body,
+            true,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(sink).unwrap();
+        assert!(text.ends_with("0\r\n\r\n"), "no terminator: {text}");
+        assert!(reusable);
     }
 
     #[tokio::test]
@@ -661,7 +687,7 @@ mod tests {
 
     const IDLE: Duration = Duration::from_secs(30);
 
-    async fn read(raw: &str, framing: Framing, limit: usize) -> Result<Bytes, BodyError> {
+    async fn read(raw: &str, framing: Framing, limit: usize) -> Result<Bytes, ReadError> {
         let mut socket = std::io::Cursor::new(raw.as_bytes().to_vec());
         let mut buf = BytesMut::new();
         read_body(&mut socket, &mut buf, framing, limit, IDLE).await
@@ -677,7 +703,7 @@ mod tests {
     async fn a_short_counted_body_is_an_error_not_a_truncation() {
         assert!(matches!(
             read("hel", Framing::Length(11), 0).await,
-            Err(BodyError::Incomplete)
+            Err(ReadError::Incomplete)
         ));
     }
 
@@ -709,7 +735,7 @@ mod tests {
     async fn a_bad_chunk_size_is_refused() {
         assert!(matches!(
             read("zz\r\nhello\r\n0\r\n\r\n", Framing::Chunked, 0).await,
-            Err(BodyError::Malformed)
+            Err(ReadError::Malformed)
         ));
     }
 
@@ -717,7 +743,7 @@ mod tests {
     async fn a_chunk_not_followed_by_crlf_is_refused() {
         assert!(matches!(
             read("5\r\nhelloXX0\r\n\r\n", Framing::Chunked, 0).await,
-            Err(BodyError::Malformed)
+            Err(ReadError::Malformed)
         ));
     }
 
@@ -725,11 +751,11 @@ mod tests {
     async fn the_limit_applies_to_both_framings() {
         assert!(matches!(
             read("hello world", Framing::Length(11), 4).await,
-            Err(BodyError::TooLarge)
+            Err(ReadError::TooLarge)
         ));
         assert!(matches!(
             read("5\r\nhello\r\n0\r\n\r\n", Framing::Chunked, 4).await,
-            Err(BodyError::TooLarge)
+            Err(ReadError::TooLarge)
         ));
     }
 
@@ -815,7 +841,7 @@ mod tests {
     /// The connection buffer is 8KiB, so a whole chunk line usually arrives
     /// in one read with its CRLF. The size-line loop only bounds a line it is
     /// still waiting for, so this is the path that has to be bounded too.
-    async fn read_buffered(raw: &[u8], limit: usize) -> Result<Bytes, BodyError> {
+    async fn read_buffered(raw: &[u8], limit: usize) -> Result<Bytes, ReadError> {
         let mut socket = std::io::Cursor::new(raw.to_vec());
         let mut buf = BytesMut::with_capacity(8 * 1024);
         read_body(&mut socket, &mut buf, Framing::Chunked, limit, IDLE).await
@@ -826,7 +852,7 @@ mod tests {
         let raw = format!("5;{}=1\r\nhello\r\n0\r\n\r\n", "a".repeat(2000));
         assert!(matches!(
             read_buffered(raw.as_bytes(), 0).await,
-            Err(BodyError::Malformed)
+            Err(ReadError::Malformed)
         ));
     }
 

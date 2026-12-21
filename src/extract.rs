@@ -1,7 +1,6 @@
 use crate::error::{Error, Result};
 use crate::types::{ToxiRequest, ToxiResponse as Response};
 use serde::de::DeserializeOwned;
-use http_body_util::BodyExt;
 
 /// Extract typed path parameters from the request
 ///
@@ -344,14 +343,14 @@ impl FromRequest for Cookies {
 ///
 /// # Example
 /// ```ignore
-/// async fn webhook_handler(Body(raw): Body<String>) -> Result<Response> {
+/// async fn webhook_handler(RawBody(raw): RawBody<String>) -> Result<Response> {
 ///     // process raw body
 ///     Ok(Response::text("Received"))
 /// }
 /// ```
-pub struct Body<T>(pub T);
+pub struct RawBody<T>(pub T);
 
-impl FromRequest for Body<String> {
+impl FromRequest for RawBody<String> {
     async fn from_request(req: &mut ToxiRequest) -> Result<Self> {
         let bytes = read_body(req).await?;
 
@@ -359,16 +358,16 @@ impl FromRequest for Body<String> {
             .map_err(|e| Error::InternalServerError(format!("Invalid UTF-8 in body: {}", e)))?
             .to_string();
         
-        Ok(Body(body_str))
+        Ok(RawBody(body_str))
     }
 }
 
 /// Extract raw request body as `Vec<u8>`
-impl FromRequest for Body<Vec<u8>> {
+impl FromRequest for RawBody<Vec<u8>> {
     async fn from_request(req: &mut ToxiRequest) -> Result<Self> {
         let bytes = read_body(req).await?;
 
-        Ok(Body(bytes.to_vec()))
+        Ok(RawBody(bytes.to_vec()))
     }
 }
 
@@ -404,7 +403,7 @@ impl WebSocketUpgrade {
             .header(http::header::UPGRADE, "websocket")
             .header(http::header::CONNECTION, "upgrade")
             .header(http::header::SEC_WEBSOCKET_ACCEPT, accept)
-            .body(crate::types::BoxBody::new(http_body_util::Empty::new().map_err(|e| match e {}).boxed()))
+            .body(crate::types::Body::empty())
             .unwrap();
             
         Response::new(res)

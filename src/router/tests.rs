@@ -468,14 +468,14 @@ async fn test_no_cors_when_not_configured() {
 
 // --- request body limits -------------------------------------------------
 
-use crate::extract::Body;
+use crate::extract::RawBody;
 
 fn sized_body(bytes: usize) -> BoxBody {
     BoxBody::from(vec![b'x'; bytes])
 }
 
 async fn post_with_limit(limit: Option<usize>, declared: Option<usize>, actual: usize) -> Result<ToxiResponse> {
-    async fn sink(Body(body): Body<Vec<u8>>) -> Result<ToxiResponse> {
+    async fn sink(RawBody(body): RawBody<Vec<u8>>) -> Result<ToxiResponse> {
         Ok(ToxiResponse::text(body.len().to_string()))
     }
 

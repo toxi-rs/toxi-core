@@ -27,7 +27,7 @@ async fn hello() -> Result<Response> {
 /// handler that answers without reading the body makes hyper reset the
 /// stream first, and h2 then ignores the follow-up by design, so the case
 /// fails for a reason that has nothing to do with the check being tested.
-async fn drain_then_hello(body: toxi_core::extract::Body<Vec<u8>>) -> Result<Response> {
+async fn drain_then_hello(body: toxi_core::extract::RawBody<Vec<u8>>) -> Result<Response> {
     let _ = body.0.len();
     Ok(Response::text("Hello, World!"))
 }
@@ -46,7 +46,7 @@ async fn blob(Query(spec): Query<Spec>) -> Result<Response> {
     Ok(Response::text(out))
 }
 
-async fn echo(body: toxi_core::extract::Body<Vec<u8>>) -> Result<Response> {
+async fn echo(body: toxi_core::extract::RawBody<Vec<u8>>) -> Result<Response> {
     Ok(Response::text(String::from_utf8_lossy(&body.0).to_string()))
 }
 

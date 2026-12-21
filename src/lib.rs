@@ -102,6 +102,14 @@ pub mod server;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 
+/// An HTTP client, behind the `client` feature.
+///
+/// A pooled, keep-alive client on the same hyper the server runs on, with
+/// the same [`Body`](types::Body) on both sides. Deadlines are on by
+/// default; retry and the circuit breaker are one line each.
+#[cfg(feature = "client")]
+pub mod client;
+
 #[cfg(feature = "lambda")]
 pub mod serverless;
 
@@ -141,7 +149,7 @@ pub mod multipart;
 pub use error::{AnyError, AnyResult, Error, Result};
 
 /// Common request extractors.
-pub use extract::{FromRequest, Json, Path, Query, State, Form, Cookies, Body, WebSocketUpgrade, PathParams};
+pub use extract::{FromRequest, Json, Path, Query, State, Form, Cookies, RawBody, WebSocketUpgrade, PathParams};
 pub use addr::ListenAddr;
 pub use json::Value;
 pub use params::{ParamValue, Params};
@@ -165,7 +173,7 @@ pub use router::{Handler, Router, IntoHandler, handler_fn, CorsConfig};
 pub use server::{Server, HttpVersion};
 
 /// Core request and response types.
-pub use types::{ToxiRequest, ToxiResponse};
+pub use types::{Body, BodyClosed, BodyError, BodySender, ToxiRequest, ToxiResponse};
 
 /// Convenience alias: `ToxiResponse` as `Response`.
 pub use types::ToxiResponse as Response;

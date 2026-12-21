@@ -9,7 +9,7 @@ async fn hello() -> Result<Response> {
     Ok(Response::text("Hello, World!"))
 }
 
-async fn echo(body: toxi_core::extract::Body<Vec<u8>>) -> Result<Response> {
+async fn echo(body: toxi_core::extract::RawBody<Vec<u8>>) -> Result<Response> {
     Ok(Response::text(String::from_utf8_lossy(&body.0).to_string()))
 }
 

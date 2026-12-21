@@ -98,6 +98,66 @@ impl ToxiResponse {
         Self(res)
     }
 
+    /// A response whose body arrives after the headers do.
+    ///
+    /// The status line and headers go out as soon as the handler returns, so
+    /// a client sees the response start before the body exists. Nothing is
+    /// buffered on the way out.
+    ///
+    /// ```rust,ignore
+    /// let (tx, body) = Body::channel();
+    /// tokio::spawn(async move {
+    ///     while let Some(chunk) = export.next().await {
+    ///         if tx.send(chunk).await.is_err() {
+    ///             break; // client hung up
+    ///         }
+    ///     }
+    /// });
+    /// Ok(Response::stream("text/csv", body))
+    /// ```
+    pub fn stream(content_type: &'static str, body: crate::types::Body) -> Self {
+        let res = Response::builder()
+            .header(CONTENT_TYPE, HeaderValue::from_static(content_type))
+            .header(SERVER, HeaderValue::from_static(SERVER_HEADER_VALUE))
+            .body(body)
+            .unwrap();
+        Self(res)
+    }
+
+    /// A Server-Sent Events response.
+    ///
+    /// Sets `text/event-stream` and turns off the two things that otherwise
+    /// swallow an event stream: response caching, and proxy buffering, which
+    /// nginx does by default and which holds every event until the stream
+    /// ends.
+    ///
+    /// The body is yours to write. `toxi-realtime`'s `SseEvent` formats one
+    /// event into the wire format this expects, and `examples/sse.rs` in the
+    /// `toxi` crate is a working endpoint with a browser client.
+    ///
+    /// ```rust,ignore
+    /// let (tx, body) = Body::channel();
+    /// tokio::spawn(async move {
+    ///     loop {
+    ///         if tx.send(SseEvent::new("tick").to_sse_string()).await.is_err() {
+    ///             break;
+    ///         }
+    ///         tokio::time::sleep(Duration::from_secs(1)).await;
+    ///     }
+    /// });
+    /// Ok(Response::event_stream(body))
+    /// ```
+    pub fn event_stream(body: crate::types::Body) -> Self {
+        let res = Response::builder()
+            .header(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"))
+            .header(http::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
+            .header("x-accel-buffering", HeaderValue::from_static("no"))
+            .header(SERVER, HeaderValue::from_static(SERVER_HEADER_VALUE))
+            .body(body)
+            .unwrap();
+        Self(res)
+    }
+
     /// Change the status, keeping the body and headers.
     ///
     /// Not every non-2xx is a failure. A readiness endpoint answering 503

@@ -169,9 +169,9 @@ where
 
         let body = match io::read_body(socket, &mut read, parsed.framing, max_body, body_idle).await {
             Ok(body) => body,
-            Err(io::BodyError::Io(e)) => return Err(e),
-            Err(io::BodyError::TimedOut) => return Ok(Outcome::Done),
-            Err(io::BodyError::TooLarge) => {
+            Err(io::ReadError::Io(e)) => return Err(e),
+            Err(io::ReadError::TimedOut) => return Ok(Outcome::Done),
+            Err(io::ReadError::TooLarge) => {
                 let _ = too_large(socket, &mut write).await;
                 return Ok(Outcome::Done);
             }
