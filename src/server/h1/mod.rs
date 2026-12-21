@@ -30,9 +30,15 @@ use tower_service::Service;
 use crate::error::Error;
 use crate::types::{Body, ToxiRequest, ToxiResponse};
 
-/// The read buffer starts here and grows if a connection needs it. The
-/// write buffer starts empty and reaches this on its first response.
-const BUFFER: usize = 8 * 1024;
+/// The read buffer a connection keeps between requests, growing if a request
+/// needs more. The write buffer starts empty and reaches this on its first
+/// response.
+///
+/// 8 KiB held per idle connection is a poor trade for a server holding a lot
+/// of them, and a request head is a few hundred bytes. A body with a declared
+/// length takes its room in one go, below, so the smaller start does not cost
+/// an upload anything.
+const BUFFER: usize = 1024;
 
 /// Buffers above this are returned to `BUFFER`, but only once a connection
 /// has gone quiet. Shrinking after every large request costs more than the

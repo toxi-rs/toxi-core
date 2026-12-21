@@ -10,6 +10,9 @@ use super::parse::Framing;
 /// A chunk header longer than this is not a chunk header. It bounds the
 /// extension too, which we skip but still have to read.
 const MAX_CHUNK_LINE: usize = 32;
+/// How much of a declared `Content-Length` is taken up front. Beyond this the
+/// buffer grows as the body actually arrives, so a lie costs the liar.
+const PRE_RESERVE_MAX: usize = 1024 * 1024;
 /// Every trailer after the final chunk, together. Trailers are rare and
 /// small; without a bound the loop below reads until the peer sends a CRLF,
 /// which it never has to.
@@ -84,6 +87,14 @@ where
         Framing::Length(len) => {
             if limit > 0 && len > limit {
                 return Err(ReadError::TooLarge);
+            }
+            // Take the room for a known length in one go rather than letting
+            // read_buf double its way there. This sits after the limit check,
+            // so it can never reserve past `limit`; the cap is for the
+            // unlimited case, where the length is still only the peer's word.
+            let want = len.min(PRE_RESERVE_MAX);
+            if want > buf.len() {
+                buf.reserve(want - buf.len());
             }
             while buf.len() < len {
                 fill(socket, buf, idle).await?;
