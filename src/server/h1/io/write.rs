@@ -9,6 +9,12 @@ use http::{HeaderMap, StatusCode};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
+/// A response body larger than this is sent beside the head rather than
+/// copied in with it, so a connection's write buffer is not left as large as
+/// the largest response it ever sent. Below it the copy is the cheaper of
+/// the two.
+const INLINE_BODY: usize = 2 * 1024;
+
 /// Write a response head and body into `out`, then flush it to the socket.
 ///
 /// `out` is the connection's buffer, reused across requests, so a steady
@@ -67,12 +73,36 @@ where
     });
     out.extend_from_slice(b"\r\n");
 
-    if !head_only && status_allows_body(status) {
-        out.extend_from_slice(body);
+    if !head_only && status_allows_body(status) && !body.is_empty() {
+        if body.len() <= INLINE_BODY {
+            // Cheaper to copy than to hand the kernel a second iovec.
+            out.extend_from_slice(body);
+            guarded::<S, _>(write_idle, socket.write_all(out)).await?;
+        } else {
+            guarded::<S, _>(write_idle, write_all_vectored(socket, &out[..], body)).await?;
+        }
+    } else {
+        guarded::<S, _>(write_idle, socket.write_all(out)).await?;
     }
-
-    guarded::<S, _>(write_idle, socket.write_all(out)).await?;
     guarded::<S, _>(write_idle, socket.flush()).await
+}
+
+/// Head and body in one syscall without joining them in memory first.
+async fn write_all_vectored<S>(socket: &mut S, head: &[u8], body: &[u8]) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    use std::io::IoSlice;
+    let mut parts = [IoSlice::new(head), IoSlice::new(body)];
+    let mut rest = &mut parts[..];
+    while !rest.is_empty() {
+        let written = socket.write_vectored(&rest[..]).await?;
+        if written == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        }
+        IoSlice::advance_slices(&mut rest, written);
+    }
+    Ok(())
 }
 
 /// How a response is framed, and how long a write may block.
