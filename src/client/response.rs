@@ -4,6 +4,8 @@ use bytes::Bytes;
 use http::{HeaderMap, StatusCode, Version};
 use http_body_util::BodyExt;
 
+use std::future::Future;
+
 use super::error::ClientError;
 use crate::types::Body;
 
@@ -112,10 +114,11 @@ impl ClientResponse {
 
     /// The body, unread, for streaming it somewhere.
     ///
-    /// The call's deadline does not reach past here: it covers the head and
-    /// it covers [`ClientResponse::bytes`] and the readers built on it,
-    /// because those are bounded. A stream you take out of the response is
-    /// yours to bound.
+    /// This one is not bounded: it is the response's own body, handed over
+    /// without a copy, which is what a proxy wants. The deadline covers the
+    /// head and the buffered readers above, both for free.
+    /// [`ClientResponse::into_bounded_body`] puts the rest of the deadline
+    /// on the stream, at the cost of one allocation.
     pub fn into_body(self) -> Body {
         self.inner.into_body()
     }
@@ -149,5 +152,65 @@ impl std::fmt::Debug for ClientResponse {
 impl From<ClientResponse> for crate::types::ToxiResponse {
     fn from(res: ClientResponse) -> Self {
         crate::types::ToxiResponse::new(res.inner)
+    }
+}
+
+/// A body that fails once the call's deadline has passed.
+///
+/// The buffered readers get the deadline for free, because they are one
+/// `timeout` around a `collect`. A body the caller streams somewhere needs
+/// this, and it costs an allocation, which is why it is a call and not the
+/// default.
+struct DeadlineBody {
+    inner: Body,
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+    after: std::time::Duration,
+}
+
+impl http_body::Body for DeadlineBody {
+    type Data = bytes::Bytes;
+    type Error = crate::types::BodyError;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>>
+    {
+        use std::task::Poll;
+        let this = self.get_mut();
+        if this.sleep.as_mut().poll(cx).is_ready() {
+            let after = this.after;
+            return Poll::Ready(Some(Err(crate::types::BodyError::new(format!(
+                "client: response body did not finish inside {after:?}"
+            )))));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl ClientResponse {
+    /// The body, unread, with the rest of the call's deadline on it.
+    ///
+    /// Use this where [`ClientResponse::into_body`] would leave a stream
+    /// unbounded. The body fails rather than hanging when the deadline
+    /// passes, and a failed body is a truncated transfer on the wire, which
+    /// is what the far end needs to see.
+    pub fn into_bounded_body(self) -> Body {
+        match self.deadline {
+            Some(after) => Body::new(DeadlineBody {
+                inner: self.inner.into_body(),
+                sleep: Box::pin(tokio::time::sleep(after)),
+                after,
+            }),
+            None => self.inner.into_body(),
+        }
     }
 }

@@ -283,3 +283,42 @@ async fn a_streamed_body_is_never_replayed_however_the_policy_reads() {
     assert_eq!(res.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn a_streamed_body_can_carry_the_deadline_and_fails_rather_than_hanging() {
+    use http_body_util::BodyExt;
+
+    // A server that sends the head and the first chunk, then stops.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let _ = sock
+            .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n")
+            .await;
+        let _ = sock.flush().await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let client = Client::builder()
+        .timeout(Duration::from_millis(250))
+        .build()
+        .unwrap();
+    let res = client
+        .get(&format!("http://{addr}/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), http::StatusCode::OK);
+
+    let started = Instant::now();
+    let err = res.into_bounded_body().collect().await.err();
+    assert!(err.is_some(), "a stalled stream read as complete");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the stream hung for {:?}",
+        started.elapsed()
+    );
+}
