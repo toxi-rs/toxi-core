@@ -147,7 +147,12 @@ pub(crate) async fn read_body(req: &mut ToxiRequest) -> Result<bytes::Bytes> {
         }
     }
 
-    let mut collected = bytes::BytesMut::new();
+    // A body that arrives in one frame is handed straight back. The HTTP/1.1
+    // codec always produces one, so this is the difference between copying
+    // every request body once and not copying it at all.
+    let mut single: Option<bytes::Bytes> = None;
+    let mut collected: Option<bytes::BytesMut> = None;
+    let mut seen = 0usize;
     let body = req.body_mut();
     loop {
         let next = match idle {
@@ -168,15 +173,32 @@ pub(crate) async fn read_body(req: &mut ToxiRequest) -> Result<bytes::Bytes> {
             continue; // trailers
         };
         if let Some(max) = limit {
-            if collected.len() + chunk.len() > max {
+            if seen + chunk.len() > max {
                 return Err(Error::PayloadTooLarge(format!(
                     "body is larger than the {max} byte limit"
                 )));
             }
         }
-        collected.extend_from_slice(chunk);
+        seen += chunk.len();
+
+        if let Some(buf) = collected.as_mut() {
+            buf.extend_from_slice(chunk);
+        } else if let Some(first) = single.take() {
+            let mut buf = bytes::BytesMut::with_capacity(first.len() + chunk.len());
+            buf.extend_from_slice(&first);
+            buf.extend_from_slice(chunk);
+            collected = Some(buf);
+        } else {
+            // Bytes is refcounted; this is a pointer, not the body.
+            single = Some(chunk.clone());
+        }
     }
-    Ok(collected.freeze())
+
+    Ok(match (collected, single) {
+        (Some(buf), _) => buf.freeze(),
+        (None, Some(one)) => one,
+        (None, None) => bytes::Bytes::new(),
+    })
 }
 
 impl<T: DeserializeOwned + Send> FromRequest for Json<T> {
@@ -363,6 +385,13 @@ impl FromRequest for RawBody<String> {
 }
 
 /// Extract raw request body as `Vec<u8>`
+impl FromRequest for RawBody<bytes::Bytes> {
+    async fn from_request(req: &mut ToxiRequest) -> Result<Self> {
+        Ok(RawBody(read_body(req).await?))
+    }
+}
+
+/// Copies the body. `RawBody<Bytes>` hands it back without copying.
 impl FromRequest for RawBody<Vec<u8>> {
     async fn from_request(req: &mut ToxiRequest) -> Result<Self> {
         let bytes = read_body(req).await?;
