@@ -20,11 +20,20 @@ const HEADROOM_NUMERATOR: u64 = 3;
 const HEADROOM_DENOMINATOR: u64 = 4;
 
 /// Connections the derived default will not exceed however many descriptors
-/// are available. A descriptor is cheap; the per-connection buffers, task
-/// and TLS state are not. At the 3.9 KB an idle HTTP/1.1 connection measured
-/// this is about 256 MB, which is a cost a host can absorb by surprise. A
-/// server that wants more says so with `max_connections`.
-const CEILING: u64 = 65_536;
+/// are available. A descriptor is cheap; the buffers, the task and the TLS
+/// state behind it are not. Measured, an established HTTP/1.1 connection
+/// that has sent a request costs about 10 KB resident, so this ceiling is
+/// roughly 160 MB, which a small host can absorb without being surprised.
+///
+/// Without it, a hard limit of 1,048,576, which is what systemd hands a
+/// service on a current distribution, would derive a cap of 786,240 and
+/// about 7.5 GB. The descriptor limit is not a statement about memory.
+///
+/// Past this, connections wait in the accept backlog, and the kernel
+/// refuses them once that fills: ordinary overload back pressure, rather
+/// than EMFILE or the OOM killer. A server that wants more says so with
+/// `max_connections`.
+const CEILING: u64 = 16_384;
 
 /// Never derive a cap below this, however small the limit.
 const FLOOR: u64 = 64;

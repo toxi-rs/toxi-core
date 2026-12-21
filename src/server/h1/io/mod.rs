@@ -1,0 +1,383 @@
+//! Reading request bodies off the wire.
+
+use bytes::{Bytes, BytesMut};
+use std::time::Duration;
+
+use tokio::io::AsyncReadExt;
+
+use super::parse::Framing;
+
+/// A chunk header longer than this is not a chunk header. It bounds the
+/// extension too, which we skip but still have to read.
+const MAX_CHUNK_LINE: usize = 32;
+/// Every trailer after the final chunk, together. Trailers are rare and
+/// small; without a bound the loop below reads until the peer sends a CRLF,
+/// which it never has to.
+const MAX_TRAILERS: usize = 8 * 1024;
+
+/// Why a request body could not be read.
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    Io(std::io::Error),
+    /// Chunked encoding that does not decode.
+    Malformed,
+    /// Larger than the server accepts.
+    TooLarge,
+    /// The peer went away mid-body.
+    Incomplete,
+    /// Nothing arrived within the idle window.
+    TimedOut,
+}
+
+impl From<std::io::Error> for ReadError {
+    fn from(e: std::io::Error) -> Self {
+        ReadError::Io(e)
+    }
+}
+
+/// One read, abandoned if nothing arrives within `idle`. The clock restarts
+/// on every call, so it measures silence, not total time.
+///
+/// The read is polled once before any timer exists: data that is already
+/// there costs no timer registration, only a read that would block does.
+async fn fill<S>(socket: &mut S, buf: &mut BytesMut, idle: Duration) -> Result<(), ReadError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use std::future::Future;
+    use std::task::Poll;
+
+    let before = buf.len();
+    let mut read = std::pin::pin!(socket.read_buf(buf));
+    let first = std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
+    let result = match first {
+        Poll::Ready(done) => done,
+        Poll::Pending => match tokio::time::timeout(idle, read).await {
+            Ok(done) => done,
+            Err(_) => return Err(ReadError::TimedOut),
+        },
+    };
+    match result {
+        Err(e) => Err(e.into()),
+        Ok(0) if buf.len() == before => Err(ReadError::Incomplete),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Read a whole request body into memory.
+///
+/// Bodies are buffered rather than streamed. Every extractor collects the body
+/// anyway, and buffering removes a whole class of lifetime and framing bugs
+/// from the connection loop. The limit is what keeps that honest.
+pub(crate) async fn read_body<S>(
+    socket: &mut S,
+    buf: &mut BytesMut,
+    framing: Framing,
+    limit: usize,
+    idle: Duration,
+) -> Result<Bytes, ReadError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    match framing {
+        Framing::None => Ok(Bytes::new()),
+        Framing::Length(len) => {
+            if limit > 0 && len > limit {
+                return Err(ReadError::TooLarge);
+            }
+            while buf.len() < len {
+                fill(socket, buf, idle).await?;
+            }
+            Ok(buf.split_to(len).freeze())
+        }
+        Framing::Chunked => read_chunked(socket, buf, limit, idle).await,
+    }
+}
+
+async fn read_chunked<S>(
+    socket: &mut S,
+    buf: &mut BytesMut,
+    limit: usize,
+    idle: Duration,
+) -> Result<Bytes, ReadError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut body = BytesMut::new();
+
+    loop {
+        // chunk-size [;ext] CRLF
+        let line_end = loop {
+            if let Some(i) = find_crlf(buf) {
+                break i;
+            }
+            if buf.len() > MAX_CHUNK_LINE {
+                return Err(ReadError::Malformed);
+            }
+            fill(socket, buf, idle).await?;
+        };
+
+        // The loop above only bounds a line it is still waiting for. A line
+        // that arrived whole, extension and all, is measured here.
+        if line_end > MAX_CHUNK_LINE {
+            return Err(ReadError::Malformed);
+        }
+
+        let line = &buf[..line_end];
+        // A chunk extension after ';' is allowed and ignored.
+        let size_text = line.split(|b| *b == b';').next().unwrap_or(line);
+        let size = chunk_size(size_text).ok_or(ReadError::Malformed)?;
+        buf.advance_past(line_end + 2);
+
+        if size == 0 {
+            // Trailers, then a final CRLF.
+            let mut trailer_bytes = 0usize;
+            loop {
+                let mut searched = 0usize;
+                let end = loop {
+                    if let Some(i) = find_crlf_from(buf, searched) {
+                        break i;
+                    }
+                    // Everything but a trailing CR has been looked at.
+                    searched = buf.len().saturating_sub(1);
+                    if buf.len() > MAX_TRAILERS {
+                        return Err(ReadError::Malformed);
+                    }
+                    fill(socket, buf, idle).await?;
+                };
+                trailer_bytes = trailer_bytes.saturating_add(end + 2);
+                if trailer_bytes > MAX_TRAILERS {
+                    return Err(ReadError::Malformed);
+                }
+                buf.advance_past(end + 2);
+                if end == 0 {
+                    break;
+                }
+            }
+            return Ok(body.freeze());
+        }
+
+        // ffffffffffffffff wraps both the limit test and `size + 2`.
+        let Some(total) = body.len().checked_add(size) else {
+            return Err(ReadError::TooLarge);
+        };
+        if limit > 0 && total > limit {
+            return Err(ReadError::TooLarge);
+        }
+        let Some(need) = size.checked_add(2) else {
+            return Err(ReadError::Malformed);
+        };
+
+        while buf.len() < need {
+            fill(socket, buf, idle).await?;
+        }
+        body.extend_from_slice(&buf[..size]);
+        if &buf[size..size + 2] != b"\r\n" {
+            return Err(ReadError::Malformed);
+        }
+        buf.advance_past(size + 2);
+    }
+}
+
+/// chunk-size is 1*HEXDIG and nothing else. `from_str_radix` also takes a
+/// leading `+`, and `trim` took surrounding space: a proxy that reads either
+/// of those differently is how a second request gets smuggled past it.
+fn chunk_size(text: &[u8]) -> Option<usize> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut size: usize = 0;
+    for byte in text {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => return None,
+        };
+        size = size.checked_mul(16)?.checked_add(digit as usize)?;
+    }
+    Some(size)
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    find_crlf_from(buf, 0)
+}
+
+/// `find_crlf`, resuming at `from`, so a loop that reads more bytes does not
+/// rescan what it has already looked at.
+fn find_crlf_from(buf: &[u8], from: usize) -> Option<usize> {
+    if from >= buf.len() {
+        return None;
+    }
+    buf[from..]
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .map(|i| i + from)
+}
+
+/// `BytesMut::advance` without pulling in the Buf trait at every call site.
+trait AdvancePast {
+    fn advance_past(&mut self, n: usize);
+}
+
+impl AdvancePast for BytesMut {
+    fn advance_past(&mut self, n: usize) {
+        use bytes::Buf;
+        self.advance(n);
+    }
+}
+
+/// Does this look like an HTTP/2 connection preface rather than HTTP/1?
+/// hyper only recognises the preface with all of it in one buffer.
+pub(crate) const H2_PREFACE_LEN: usize = 24;
+
+pub(crate) fn looks_like_h2(buf: &[u8]) -> bool {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let n = buf.len().min(PREFACE.len());
+    n > 0 && buf[..n] == PREFACE[..n]
+}
+
+mod write;
+
+pub(crate) use write::{write_response, write_streaming_response, Wire};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+
+    const IDLE: Duration = Duration::from_secs(30);
+
+    async fn read(raw: &str, framing: Framing, limit: usize) -> Result<Bytes, ReadError> {
+        let mut socket = std::io::Cursor::new(raw.as_bytes().to_vec());
+        let mut buf = BytesMut::new();
+        read_body(&mut socket, &mut buf, framing, limit, IDLE).await
+    }
+
+
+    #[tokio::test]
+    async fn a_counted_body_reads_exactly() {
+        let got = read("hello world", Framing::Length(11), 0).await.unwrap();
+        assert_eq!(&got[..], b"hello world");
+    }
+
+
+    #[tokio::test]
+    async fn a_short_counted_body_is_an_error_not_a_truncation() {
+        assert!(matches!(
+            read("hel", Framing::Length(11), 0).await,
+            Err(ReadError::Incomplete)
+        ));
+    }
+
+
+    #[tokio::test]
+    async fn a_chunked_body_reassembles() {
+        let got = read("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", Framing::Chunked, 0)
+            .await
+            .unwrap();
+        assert_eq!(&got[..], b"hello world");
+    }
+
+
+    #[tokio::test]
+    async fn chunk_extensions_are_ignored() {
+        let got = read("5;a=b\r\nhello\r\n0\r\n\r\n", Framing::Chunked, 0)
+            .await
+            .unwrap();
+        assert_eq!(&got[..], b"hello");
+    }
+
+
+    #[tokio::test]
+    async fn trailers_are_consumed() {
+        let got = read("5\r\nhello\r\n0\r\nX-A: 1\r\n\r\n", Framing::Chunked, 0)
+            .await
+            .unwrap();
+        assert_eq!(&got[..], b"hello");
+    }
+
+
+    #[tokio::test]
+    async fn a_bad_chunk_size_is_refused() {
+        assert!(matches!(
+            read("zz\r\nhello\r\n0\r\n\r\n", Framing::Chunked, 0).await,
+            Err(ReadError::Malformed)
+        ));
+    }
+
+
+    #[tokio::test]
+    async fn a_chunk_not_followed_by_crlf_is_refused() {
+        assert!(matches!(
+            read("5\r\nhelloXX0\r\n\r\n", Framing::Chunked, 0).await,
+            Err(ReadError::Malformed)
+        ));
+    }
+
+
+    #[tokio::test]
+    async fn the_limit_applies_to_both_framings() {
+        assert!(matches!(
+            read("hello world", Framing::Length(11), 4).await,
+            Err(ReadError::TooLarge)
+        ));
+        assert!(matches!(
+            read("5\r\nhello\r\n0\r\n\r\n", Framing::Chunked, 4).await,
+            Err(ReadError::TooLarge)
+        ));
+    }
+
+
+    #[tokio::test]
+    async fn no_body_reads_nothing() {
+        let got = read("", Framing::None, 0).await.unwrap();
+        assert!(got.is_empty());
+    }
+
+
+    #[test]
+    fn the_h2_preface_is_recognised_even_partially() {
+        assert!(looks_like_h2(b"PRI * HTTP/2.0\r\n"));
+        assert!(looks_like_h2(b"PRI"));
+        assert!(!looks_like_h2(b"GET / HTTP/1.1"));
+        assert!(!looks_like_h2(b""));
+    }
+
+
+    /// The connection buffer is 8KiB, so a whole chunk line usually arrives
+    /// in one read with its CRLF. The size-line loop only bounds a line it is
+    /// still waiting for, so this is the path that has to be bounded too.
+    async fn read_buffered(raw: &[u8], limit: usize) -> Result<Bytes, ReadError> {
+        let mut socket = std::io::Cursor::new(raw.to_vec());
+        let mut buf = BytesMut::with_capacity(8 * 1024);
+        read_body(&mut socket, &mut buf, Framing::Chunked, limit, IDLE).await
+    }
+
+
+    #[tokio::test]
+    async fn a_long_chunk_extension_is_refused() {
+        let raw = format!("5;{}=1\r\nhello\r\n0\r\n\r\n", "a".repeat(2000));
+        assert!(matches!(
+            read_buffered(raw.as_bytes(), 0).await,
+            Err(ReadError::Malformed)
+        ));
+    }
+
+
+    /// chunk-size is 1*HEXDIG. Anything our hex parser is more generous about
+    /// than a proxy in front of us is a way to smuggle a body past it.
+    #[tokio::test]
+    async fn a_chunk_size_must_be_plain_hex_digits() {
+        for bad in ["+5", " 5", "5 ", "\t5", "0x5", "-5", ""] {
+            let raw = format!("{bad}\r\nhello\r\n0\r\n\r\n");
+            assert!(
+                read_buffered(raw.as_bytes(), 0).await.is_err(),
+                "accepted chunk size {bad:?}"
+            );
+        }
+        // Leading zeros are legal.
+        let got = read_buffered(b"00005\r\nhello\r\n0\r\n\r\n", 0).await.unwrap();
+        assert_eq!(&got[..], b"hello");
+    }
+}
