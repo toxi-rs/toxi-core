@@ -111,6 +111,9 @@ where
     /// that accepted it. A single accept loop cannot keep much more than
     /// one core busy once TLS handshakes are in the path, however many
     /// cores the runtime behind it has.
+    ///
+    /// Per listener, not per process: this and every other listener in the
+    /// process each default to one per core, so they multiply.
     pub fn with_workers(mut self, count: usize) -> Self {
         self.workers = Some(count.max(1));
         self
