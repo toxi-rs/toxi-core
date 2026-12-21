@@ -238,12 +238,12 @@ pub(crate) async fn write_response<S>(
     status: StatusCode,
     headers: &HeaderMap,
     body: &[u8],
-    keep_alive: bool,
-    head_only: bool,
+    wire: Wire,
 ) -> std::io::Result<()>
 where
     S: tokio::io::AsyncWrite + Unpin,
 {
+    let Wire { keep_alive, head_only, chunked: _, idle: write_idle } = wire;
     out.clear();
     out.extend_from_slice(b"HTTP/1.1 ");
     out.extend_from_slice(status.as_str().as_bytes());
@@ -290,8 +290,24 @@ where
         out.extend_from_slice(body);
     }
 
-    socket.write_all(out).await?;
-    socket.flush().await
+    guarded::<S, _>(write_idle, socket.write_all(out)).await?;
+    guarded::<S, _>(write_idle, socket.flush()).await
+}
+
+/// How a response is framed, and how long a write may block.
+///
+/// These travelled as four trailing positional arguments, which at the
+/// call site was `true, false, true, None`.
+#[derive(Clone, Copy)]
+pub(crate) struct Wire {
+    /// Whether the connection may carry another request after this one.
+    pub keep_alive: bool,
+    /// A HEAD request: headers only, whatever the handler produced.
+    pub head_only: bool,
+    /// Chunked framing. HTTP/1.0 peers cannot read it.
+    pub chunked: bool,
+    /// How long a single write may be blocked on the socket.
+    pub idle: Option<Duration>,
 }
 
 /// Write a response whose body is not in hand yet, framing it as it arrives.
@@ -308,13 +324,12 @@ pub(crate) async fn write_streaming_response<S>(
     status: StatusCode,
     headers: &HeaderMap,
     mut body: crate::types::Body,
-    keep_alive: bool,
-    head_only: bool,
-    chunked: bool,
+    wire: Wire,
 ) -> std::io::Result<bool>
 where
     S: tokio::io::AsyncWrite + Unpin,
 {
+    let Wire { keep_alive, head_only, chunked, idle: write_idle } = wire;
     let sends_body = !head_only && status_allows_body(status);
 
     out.clear();
@@ -355,8 +370,8 @@ where
     });
     out.extend_from_slice(b"\r\n");
 
-    socket.write_all(out).await?;
-    socket.flush().await?;
+    guarded::<S, _>(write_idle, socket.write_all(out)).await?;
+    guarded::<S, _>(write_idle, socket.flush()).await?;
     out.clear();
 
     if !sends_body {
@@ -382,16 +397,16 @@ where
             let mut digits = hex_buf();
             out.extend_from_slice(write_hex(&mut digits, data.len()));
             out.extend_from_slice(b"\r\n");
-            socket.write_all(out).await?;
+            guarded::<S, _>(write_idle, socket.write_all(out)).await?;
             // Straight from the frame. Copying it through the connection
             // buffer would leave that buffer as large as the largest frame
             // for as long as the connection lives.
-            socket.write_all(data).await?;
-            socket.write_all(b"\r\n").await?;
+            guarded::<S, _>(write_idle, socket.write_all(data)).await?;
+            guarded::<S, _>(write_idle, socket.write_all(b"\r\n")).await?;
         } else {
-            socket.write_all(data).await?;
+            guarded::<S, _>(write_idle, socket.write_all(data)).await?;
         }
-        socket.flush().await?;
+        guarded::<S, _>(write_idle, socket.flush()).await?;
     }
     out.clear();
 
@@ -403,10 +418,33 @@ where
     }
 
     if chunked {
-        socket.write_all(b"0\r\n\r\n").await?;
-        socket.flush().await?;
+        guarded::<S, _>(write_idle, socket.write_all(b"0\r\n\r\n")).await?;
+        guarded::<S, _>(write_idle, socket.flush()).await?;
     }
     Ok(reusable)
+}
+
+/// One write, abandoned if the socket takes longer than `idle` to accept it.
+///
+/// This measures time blocked on the socket, not time between frames: a
+/// handler with nothing to send yet is awaiting its own body, not this. So
+/// an event stream that ticks once a minute is unaffected, while a reader
+/// that stops reading fills the send buffer and is cut off.
+async fn guarded<S, F>(idle: Option<Duration>, op: F) -> std::io::Result<()>
+where
+    S: ?Sized,
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    match idle {
+        None => op.await,
+        Some(limit) => match tokio::time::timeout(limit, op).await {
+            Ok(result) => result,
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the client stopped reading",
+            )),
+        },
+    }
 }
 
 /// 1xx, 204 and 304 carry no body, whatever the handler produced.
@@ -489,9 +527,7 @@ mod tests {
             StatusCode::OK,
             &HeaderMap::new(),
             streaming_body(vec!["one", "two"]),
-            true,
-            false,
-            true,
+            Wire { keep_alive: true, head_only: false, chunked: true, idle: None },
         )
         .await
         .unwrap();
@@ -557,9 +593,7 @@ mod tests {
                 StatusCode::OK,
                 &HeaderMap::new(),
                 body,
-                true,
-                false,
-                true,
+                Wire { keep_alive: true, head_only: false, chunked: true, idle: None },
             )
             .await
         });
@@ -602,9 +636,7 @@ mod tests {
             StatusCode::OK,
             &HeaderMap::new(),
             body,
-            true,
-            false,
-            true,
+            Wire { keep_alive: true, head_only: false, chunked: true, idle: None },
         )
         .await
         .unwrap();
@@ -630,15 +662,108 @@ mod tests {
             StatusCode::OK,
             &HeaderMap::new(),
             body,
-            true,
-            false,
-            true,
+            Wire { keep_alive: true, head_only: false, chunked: true, idle: None },
         )
         .await
         .unwrap();
         let text = String::from_utf8(sink).unwrap();
         assert!(text.ends_with("0\r\n\r\n"), "no terminator: {text}");
         assert!(reusable);
+    }
+
+    /// A socket that accepts the head and then never takes another byte,
+    /// which is what a client that stopped reading looks like once its
+    /// window closes.
+    struct Deaf {
+        taken: usize,
+    }
+
+    impl tokio::io::AsyncWrite for Deaf {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.taken == 0 {
+                self.taken += buf.len();
+                return std::task::Poll::Ready(Ok(buf.len()));
+            }
+            std::task::Poll::Pending
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_reading_is_let_go() {
+        let (tx, body) = crate::types::Body::channel();
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                if tx.send(Bytes::from_static(b"chunk")).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut deaf = Deaf { taken: 0 };
+        let mut out = BytesMut::new();
+        let outcome = write_streaming_response(
+            &mut deaf,
+            &mut out,
+            StatusCode::OK,
+            &HeaderMap::new(),
+            body,
+            Wire {
+                keep_alive: true,
+                head_only: false,
+                chunked: true,
+                idle: Some(Duration::from_secs(5)),
+            },
+        )
+        .await;
+        let err = outcome.expect_err("a write that never completes should not return Ok");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_the_timeout_a_deaf_client_is_held_forever() {
+        let (tx, body) = crate::types::Body::channel();
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                if tx.send(Bytes::from_static(b"chunk")).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut deaf = Deaf { taken: 0 };
+        let mut out = BytesMut::new();
+        let held = tokio::time::timeout(
+            Duration::from_secs(3600),
+            write_streaming_response(
+                &mut deaf,
+                &mut out,
+                StatusCode::OK,
+                &HeaderMap::new(),
+                body,
+                Wire {
+                    keep_alive: true,
+                    head_only: false,
+                    chunked: true,
+                    idle: None,
+                },
+            ),
+        )
+        .await;
+        assert!(held.is_err(), "unset means never, and it returned instead");
     }
 
     #[tokio::test]
@@ -651,9 +776,7 @@ mod tests {
             StatusCode::OK,
             &HeaderMap::new(),
             streaming_body(vec!["one", "two"]),
-            true,
-            false,
-            false,
+            Wire { keep_alive: true, head_only: false, chunked: false, idle: None },
         )
         .await
         .unwrap();
@@ -674,9 +797,7 @@ mod tests {
             StatusCode::OK,
             &HeaderMap::new(),
             streaming_body(vec!["one"]),
-            true,
-            true,
-            true,
+            Wire { keep_alive: true, head_only: true, chunked: true, idle: None },
         )
         .await
         .unwrap();
@@ -791,8 +912,7 @@ mod tests {
             StatusCode::NO_CONTENT,
             &HeaderMap::new(),
             b"ignored",
-            true,
-            false,
+            Wire { keep_alive: true, head_only: false, chunked: false, idle: None },
         )
         .await
         .unwrap();
@@ -812,8 +932,7 @@ mod tests {
             StatusCode::OK,
             &HeaderMap::new(),
             b"hello",
-            true,
-            true,
+            Wire { keep_alive: true, head_only: true, chunked: false, idle: None },
         )
         .await
         .unwrap();
@@ -829,7 +948,7 @@ mod tests {
         headers.insert(http::header::CONNECTION, "keep-alive".parse().unwrap());
         let mut out = BytesMut::new();
         let mut sink: Vec<u8> = Vec::new();
-        write_response(&mut sink, &mut out, StatusCode::OK, &headers, b"hi", false, false)
+        write_response(&mut sink, &mut out, StatusCode::OK, &headers, b"hi", Wire { keep_alive: false, head_only: false, chunked: false, idle: None })
             .await
             .unwrap();
         let text = String::from_utf8(sink).unwrap().to_lowercase();
@@ -880,7 +999,7 @@ mod tests {
         headers.insert(http::header::CONTENT_LENGTH, "100".parse().unwrap());
         let mut out = BytesMut::new();
         let mut sink: Vec<u8> = Vec::new();
-        write_response(&mut sink, &mut out, StatusCode::OK, &headers, b"hi", true, false)
+        write_response(&mut sink, &mut out, StatusCode::OK, &headers, b"hi", Wire { keep_alive: true, head_only: false, chunked: false, idle: None })
             .await
             .unwrap();
         let text = String::from_utf8(sink).unwrap().to_lowercase();

@@ -45,6 +45,10 @@ const SHRINK_AFTER: u8 = 4;
 /// The head of a request may not exceed this.
 const MAX_HEAD: usize = 64 * 1024;
 
+/// Time allowed to take a refusal off our hands. A peer that will not read
+/// its own 400 is not worth a held connection.
+const REFUSAL_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Time allowed to deliver a request head. Slowloris otherwise.
 const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
 
@@ -70,6 +74,7 @@ pub(crate) async fn serve<S>(
     service: &mut S,
     max_body: usize,
     body_idle: std::time::Duration,
+    write_idle: Option<std::time::Duration>,
     cors: Option<&std::sync::Arc<crate::server::adapter::ResolvedCors>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Outcome, std::io::Error>
@@ -234,8 +239,7 @@ where
                     status,
                     &headers,
                     &bytes,
-                    keep_alive,
-                    head_only,
+                    io::Wire { keep_alive, head_only, chunked: false, idle: write_idle },
                 )
                 .await?;
                 bytes.len()
@@ -247,9 +251,7 @@ where
                     status,
                     &headers,
                     body,
-                    keep_alive,
-                    head_only,
-                    chunked,
+                    io::Wire { keep_alive, head_only, chunked, idle: write_idle },
                 )
                 .await?;
                 keep_alive = reusable;
@@ -319,8 +321,7 @@ where
         StatusCode::BAD_REQUEST,
         &headers,
         refused.reason().as_bytes(),
-        false,
-        false,
+        io::Wire { keep_alive: false, head_only: false, chunked: false, idle: Some(REFUSAL_WRITE_TIMEOUT) },
     )
     .await
 }
@@ -335,8 +336,7 @@ where
         StatusCode::PAYLOAD_TOO_LARGE,
         &HeaderMap::new(),
         b"payload too large",
-        false,
-        false,
+        io::Wire { keep_alive: false, head_only: false, chunked: false, idle: Some(REFUSAL_WRITE_TIMEOUT) },
     )
     .await
 }

@@ -33,6 +33,7 @@ pub(crate) struct Serving<S> {
     pub http_version: HttpVersion,
     pub max_body_size: usize,
     pub body_idle: std::time::Duration,
+    pub write_idle: Option<std::time::Duration>,
     pub permits: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
@@ -45,6 +46,7 @@ impl<S: Clone> Clone for Serving<S> {
             http_version: self.http_version,
             max_body_size: self.max_body_size,
             body_idle: self.body_idle,
+            write_idle: self.write_idle,
             permits: self.permits.clone(),
         }
     }
@@ -351,6 +353,7 @@ async fn serve_connection<S>(
                 &mut service,
                 serving.max_body_size,
                 serving.body_idle,
+                serving.write_idle,
                 serving.resolved_cors.as_ref(),
                 closing,
             )
@@ -678,6 +681,7 @@ mod shutdown_tests {
             http_version: HttpVersion::Http1,
             max_body_size: 1024 * 1024,
             body_idle: Duration::from_secs(5),
+            write_idle: None,
             permits: None,
         }
     }

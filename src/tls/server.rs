@@ -63,6 +63,7 @@ pub struct SecureServer<S> {
     reuse_port: bool,
     shutdown_grace: Duration,
     drain_delay: Duration,
+    raise_file_limit: bool,
 }
 
 impl<S> SecureServer<S>
@@ -83,6 +84,7 @@ where
             body_idle: Duration::from_secs(30),
             cors: None,
             max_connections: None,
+            raise_file_limit: true,
             reuse_port: true,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             drain_delay: Duration::ZERO,
@@ -142,6 +144,15 @@ where
         self
     }
 
+    /// Whether to raise the soft descriptor limit toward the hard limit at
+    /// startup. On by default. See [`Server::raise_file_limit`].
+    ///
+    /// [`Server::raise_file_limit`]: crate::server::Server::raise_file_limit
+    pub fn raise_file_limit(mut self, raise: bool) -> Self {
+        self.raise_file_limit = raise;
+        self
+    }
+
     /// Share the listening address through SO_REUSEPORT. On by default; see
     /// [`Server::reuse_port`](crate::server::Server::reuse_port).
     pub fn reuse_port(mut self, share: bool) -> Self {
@@ -184,6 +195,25 @@ where
         };
         let acceptor = TlsAcceptor::from(Arc::new(tls_config.load_config_for_protocols(alpn)?));
 
+        let count = self
+            .workers
+            .unwrap_or_else(accept::default_workers)
+            .max(1);
+
+        let descriptors = if self.raise_file_limit {
+            crate::server::limits::raise()
+        } else {
+            crate::server::limits::current()
+        };
+        let cap = self.max_connections.unwrap_or_else(|| {
+            crate::server::limits::default_max_connections(descriptors.soft, count)
+        });
+        log::info!(
+            "descriptor limit {} (hard {}), capping connections at {cap} per worker across {count}",
+            descriptors.soft,
+            descriptors.hard
+        );
+
         let secured = Secured {
             service: self.service.clone(),
             acceptor,
@@ -191,15 +221,8 @@ where
             cors: self.cors.clone(),
             max_body_size: self.max_body_size,
             body_idle: self.body_idle,
-            permits: self
-                .max_connections
-                .map(|n| Arc::new(tokio::sync::Semaphore::new(n))),
+            permits: Some(Arc::new(tokio::sync::Semaphore::new(cap))),
         };
-
-        let count = self
-            .workers
-            .unwrap_or_else(accept::default_workers)
-            .max(1);
         let reuse_port = self.reuse_port && accept::reuseport_supported();
         let grace = self.shutdown_grace;
         let drain_delay = self.drain_delay;
@@ -300,6 +323,7 @@ where
         if let Some(cap) = self.max_connections {
             server = server.max_connections(cap);
         }
+        server = server.raise_file_limit(self.raise_file_limit);
         server.listen(addr).await
     }
 }

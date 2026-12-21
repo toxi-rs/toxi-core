@@ -64,6 +64,7 @@ pub(crate) mod accept;
 #[cfg(feature = "h1")]
 mod h1;
 pub(crate) mod adapter;
+pub mod limits;
 
 pub use adapter::BodyAdapter;
 use accept::Serving;
@@ -79,6 +80,8 @@ pub struct Server<S> {
     http_version: HttpVersion,
     max_body_size: usize,
     body_idle: std::time::Duration,
+    write_idle: Option<std::time::Duration>,
+    raise_file_limit: bool,
     workers: Option<usize>,
     max_connections: Option<usize>,
     reuse_port: bool,
@@ -105,6 +108,8 @@ where
             max_connections: None,
             max_body_size: 10 * 1024 * 1024, // 10 MB
             body_idle: std::time::Duration::from_secs(30),
+            write_idle: None,
+            raise_file_limit: true,
             workers: None,
             reuse_port: true,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
@@ -173,9 +178,50 @@ where
         self
     }
 
-    /// Cap concurrent connections per worker. Unset means no cap.
+    /// How long a response write may be blocked on the socket before the
+    /// connection is dropped. Unset means never, which is the default.
+    ///
+    /// This measures time blocked on the socket, not time between frames.
+    /// A handler with nothing to send yet is waiting on its own body, not
+    /// on the client, so an event stream that ticks once an hour is
+    /// unaffected. A client that stops reading is not: once its receive
+    /// window closes and our send buffer fills, the write blocks, and that
+    /// is what this bounds.
+    ///
+    /// Worth setting on anything that streams. A reader that goes away
+    /// without closing the socket otherwise holds a connection, a task and
+    /// the buffers behind it for as long as the kernel keeps the socket
+    /// alive, which with the default keepalive settings is two hours.
+    ///
+    /// Applies to the built-in HTTP/1.1 path.
+    pub fn with_write_idle_timeout(mut self, idle: std::time::Duration) -> Self {
+        self.write_idle = Some(idle.max(std::time::Duration::from_millis(1)));
+        self
+    }
+
+    /// Cap concurrent connections per worker.
+    ///
+    /// Unset, the cap is derived from the process descriptor limit, which
+    /// the server raises toward its hard limit at startup. See
+    /// [`limits::default_max_connections`].
     pub fn max_connections(mut self, per_worker: usize) -> Self {
         self.max_connections = Some(per_worker.max(1));
+        self
+    }
+
+    /// Whether to raise the soft descriptor limit toward the hard limit at
+    /// startup. On by default.
+    ///
+    /// The soft limit is 1024 on most Linux distributions and every
+    /// connection is a descriptor, so a process with room for hundreds of
+    /// thousands of connections otherwise stops at a few hundred with
+    /// EMFILE. Raising it needs no privilege, never touches the hard limit
+    /// and never lowers anything, so a container or unit file that set a
+    /// deliberate ceiling keeps it.
+    ///
+    /// Turn it off if something else in the process owns the limit.
+    pub fn raise_file_limit(mut self, raise: bool) -> Self {
+        self.raise_file_limit = raise;
         self
     }
 
@@ -283,6 +329,21 @@ where
             );
         }
 
+        // Before the cap is derived, because the cap is derived from it.
+        let descriptors = if self.raise_file_limit {
+            limits::raise()
+        } else {
+            limits::current()
+        };
+        let cap = self
+            .max_connections
+            .unwrap_or_else(|| limits::default_max_connections(descriptors.soft, count));
+        log::info!(
+            "descriptor limit {} (hard {}), capping connections at {cap} per worker across {count}",
+            descriptors.soft,
+            descriptors.hard
+        );
+
         let shutdown = accept::shutdown_channel();
         let serving = Serving {
             service: self.service,
@@ -294,9 +355,8 @@ where
             http_version: self.http_version,
             max_body_size: self.max_body_size,
             body_idle: self.body_idle,
-            permits: self
-                .max_connections
-                .map(|n| std::sync::Arc::new(tokio::sync::Semaphore::new(n))),
+            write_idle: self.write_idle,
+            permits: Some(std::sync::Arc::new(tokio::sync::Semaphore::new(cap))),
         };
 
         if count > 1 {
