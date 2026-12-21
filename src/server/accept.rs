@@ -328,6 +328,11 @@ where
     Ok(())
 }
 
+/// Serve one connection.
+///
+/// The hyper calls below are boxed. Both are cold, an HTTP/1.1 connection
+/// never reaches them, and inlining them put hyper's whole connection state
+/// into the size of every spawned task.
 async fn serve_connection<S>(
     stream: TcpStream,
     serving: Serving<S>,
@@ -364,7 +369,7 @@ async fn serve_connection<S>(
                 // the socket, or it starts reading midway through a request.
                 Ok(super::h1::Outcome::NotOurProtocol(read)) => {
                     let io = TokioIo::new(super::h1::Rewind::new(read, stream));
-                    serve_with_hyper(io, serving, shutdown).await;
+                    Box::pin(serve_with_hyper(io, serving, shutdown)).await;
                     return;
                 }
                 Err(e) => {
@@ -377,7 +382,7 @@ async fn serve_connection<S>(
     };
 
     let io = TokioIo::new(stream);
-    serve_with_hyper(io, serving, shutdown).await;
+    Box::pin(serve_with_hyper(io, serving, shutdown)).await;
 }
 
 // Flow-control credit, not buffers: this bounds how much a peer may have
