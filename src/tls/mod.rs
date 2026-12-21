@@ -51,28 +51,7 @@ impl TlsConfig {
     /// other. Advertising nothing is worse still: an h2 client refuses the
     /// handshake outright.
     pub fn load_config_for_protocols(&self, protocols: &[&[u8]]) -> Result<ServerConfig> {
-        // rustls 0.23 selects no crypto provider by default; without an
-        // explicit install every TLS handshake panics at runtime. One is
-        // installed here so every TLS user is covered. The call is idempotent
-        // and a repeated install from another crate is ignored.
-        //
-        // ring is the default because aws-lc-rs wants a C compiler and cmake,
-        // which is what moving to rustls got rid of, and it breaks the static
-        // musl build the CLI ships. aws-lc-rs is quicker at AES-GCM, so the
-        // `tls-aws-lc` feature picks it for anyone serving enough TLS to care
-        // and able to carry the toolchain.
-        #[cfg(feature = "tls-aws-lc")]
-        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-
-        // rustls deprecated this in 0.23.48, pointing at aws-lc-rs for
-        // post-quantum key exchange. There is no non-deprecated way to build a
-        // ring provider, the backing type is private, so the choice is this
-        // line or a C toolchain.
-        #[cfg(not(feature = "tls-aws-lc"))]
-        #[allow(deprecated)]
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-
-        let _ = rustls::crypto::CryptoProvider::install_default((*provider).clone());
+        let provider = default_provider();
 
         let certs = load_certs(&self.cert_path)?;
         let key = load_private_key(&self.key_path)?;
@@ -88,6 +67,34 @@ impl TlsConfig {
 
         Ok(config)
     }
+}
+
+/// The crypto provider every rustls user in this crate shares.
+///
+/// rustls 0.23 selects no provider by default; without an explicit install
+/// every handshake panics at runtime. One is installed here so the server,
+/// the client and anything else are covered. The call is idempotent and a
+/// repeated install from another crate is ignored.
+///
+/// ring is the default because aws-lc-rs wants a C compiler and cmake, which
+/// is what moving to rustls got rid of, and it breaks the static musl build
+/// the CLI ships. aws-lc-rs is quicker at AES-GCM, so the `tls-aws-lc`
+/// feature picks it for anyone serving enough TLS to care and able to carry
+/// the toolchain.
+pub fn default_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    #[cfg(feature = "tls-aws-lc")]
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+
+    // rustls deprecated this in 0.23.48, pointing at aws-lc-rs for
+    // post-quantum key exchange. There is no non-deprecated way to build a
+    // ring provider, the backing type is private, so the choice is this line
+    // or a C toolchain.
+    #[cfg(not(feature = "tls-aws-lc"))]
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+
+    let _ = rustls::crypto::CryptoProvider::install_default((*provider).clone());
+    provider
 }
 
 fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {

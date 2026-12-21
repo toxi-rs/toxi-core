@@ -2239,6 +2239,7 @@ dependencies = [
  "tower",
  "tower-service",
  "toxi-config",
+ "webpki-roots",
 ]
 
 [[package]]
