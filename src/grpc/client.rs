@@ -19,6 +19,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
+use super::timeout::{encode_timeout, parse_timeout};
 use super::{code, decode_frame, encode_frame};
 use crate::error::{Error, Result};
 
@@ -43,6 +44,12 @@ impl From<GrpcStatus> for Error {
             code::NOT_FOUND => Error::NotFound(s.message),
             code::INVALID_ARGUMENT => Error::BadRequest(s.message),
             code::UNAVAILABLE => Error::ServiceUnavailable(s.message),
+            // The callee gave up on the deadline this call carried. That is
+            // the dependency being too slow, not this process breaking.
+            code::DEADLINE_EXCEEDED => Error::ServiceUnavailable(s.message),
+            code::RESOURCE_EXHAUSTED => Error::RateLimited(s.message),
+            code::UNAUTHENTICATED => Error::Unauthorized(s.message),
+            code::PERMISSION_DENIED => Error::Forbidden(s.message),
             _ => Error::InternalServerError(s.to_string()),
         }
     }
@@ -139,6 +146,12 @@ impl GrpcClient {
 
     /// The same call, with metadata. This is how a request id crosses a hop:
     /// put `x-request-id` in here and the next service logs the same one.
+    ///
+    /// A `grpc-timeout` in the metadata is a deadline inherited from
+    /// whoever is waiting on this service, which is what
+    /// `GrpcContext::outgoing` puts there. The call takes the shorter of
+    /// that and this client's own, so a deadline only ever tightens as it
+    /// travels and no hop can extend one set in front of it.
     pub async fn unary_with<Req, Res>(
         &self,
         path: &str,
@@ -149,14 +162,39 @@ impl GrpcClient {
         Req: prost::Message,
         Res: prost::Message + Default,
     {
-        let call = self.call_inner::<Req, Res>(path, msg, metadata);
-        match tokio::time::timeout(self.timeout, call).await {
+        let deadline = self.effective_timeout(metadata);
+        let call = self.call_inner::<Req, Res>(path, msg, metadata, deadline);
+        match tokio::time::timeout(deadline, call).await {
             Ok(result) => result,
             Err(_) => Err(Error::ServiceUnavailable(format!(
                 "grpc client: {} {} timed out after {:?}",
-                self.authority, path, self.timeout
+                self.authority, path, deadline
             ))),
         }
+    }
+
+    /// Ask `grpc.health.v1.Health/Check` about a service. An empty name
+    /// asks about the process.
+    pub async fn health_check(&self, service: &str) -> Result<super::health::ServingStatus> {
+        let reply: super::health::HealthCheckResponse = self
+            .unary(
+                super::health::CHECK,
+                &super::health::HealthCheckRequest {
+                    service: service.to_string(),
+                },
+            )
+            .await?;
+        Ok(super::health::ServingStatus::try_from(reply.status)
+            .unwrap_or(super::health::ServingStatus::Unknown))
+    }
+
+    /// This client's deadline, or the caller's, whichever runs out first.
+    fn effective_timeout(&self, metadata: &HeaderMap) -> Duration {
+        metadata
+            .get("grpc-timeout")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_timeout)
+            .map_or(self.timeout, |inherited| inherited.min(self.timeout))
     }
 
     async fn call_inner<Req, Res>(
@@ -164,6 +202,7 @@ impl GrpcClient {
         path: &str,
         msg: &Req,
         metadata: &HeaderMap,
+        deadline: Duration,
     ) -> Result<Res>
     where
         Req: prost::Message,
@@ -183,7 +222,10 @@ impl GrpcClient {
             .uri(&uri)
             .header(http::header::CONTENT_TYPE, "application/grpc")
             .header("te", "trailers")
-            .header("grpc-accept-encoding", "identity");
+            .header("grpc-accept-encoding", "identity")
+            // The callee gets the deadline, not just this process. Without
+            // it a timeout here leaves the work behind it running.
+            .header("grpc-timeout", encode_timeout(deadline));
 
         if let Some(headers) = builder.headers_mut() {
             for (name, value) in metadata {

@@ -18,17 +18,27 @@ use crate::error::{Error, Result};
 use crate::types::{Body, ToxiRequest, ToxiResponse};
 
 mod client;
+mod context;
+pub mod health;
+mod timeout;
 
 pub use client::{GrpcClient, GrpcStatus};
+pub use context::{GrpcContext, PROPAGATED};
+pub use timeout::{encode_timeout, parse_timeout};
 
 /// gRPC status codes, the ones a server actually returns.
 pub mod code {
     pub const OK: u16 = 0;
+    pub const CANCELLED: u16 = 1;
     pub const INVALID_ARGUMENT: u16 = 3;
+    pub const DEADLINE_EXCEEDED: u16 = 4;
     pub const NOT_FOUND: u16 = 5;
+    pub const PERMISSION_DENIED: u16 = 7;
+    pub const RESOURCE_EXHAUSTED: u16 = 8;
     pub const UNIMPLEMENTED: u16 = 12;
     pub const INTERNAL: u16 = 13;
     pub const UNAVAILABLE: u16 = 14;
+    pub const UNAUTHENTICATED: u16 = 16;
 }
 
 const CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/grpc");
@@ -163,6 +173,37 @@ where
     F: Fn(Req) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<Res>> + Send + 'static,
 {
+    unary_ctx(move |_ctx, msg| f(msg))
+}
+
+/// The same, for a handler that has to call something itself.
+///
+/// The [`GrpcContext`] carries the metadata the call arrived with and what
+/// is left of the caller's deadline. `ctx.outgoing()` is the metadata for
+/// the next hop, deadline included, so a timeout at the edge reaches the
+/// service three hops in instead of leaving it working on an answer nobody
+/// is waiting for.
+///
+/// ```rust,ignore
+/// router.post(GET_ORDER, grpc::unary_ctx(move |ctx, req: OrderRequest| {
+///     let catalog = catalog.clone();
+///     async move {
+///         let item: Item = catalog.unary_with(GET_ITEM, &lookup, &ctx.outgoing()).await?;
+///         Ok(Order { item: Some(item) })
+///     }
+/// }));
+/// ```
+pub fn unary_ctx<Req, Res, F, Fut>(f: F) -> impl Fn(ToxiRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToxiResponse>> + Send>>
+    + Clone
+    + Send
+    + Sync
+    + 'static
+where
+    Req: prost::Message + Default + 'static,
+    Res: prost::Message + 'static,
+    F: Fn(GrpcContext, Req) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Res>> + Send + 'static,
+{
     move |req: ToxiRequest| {
         let f = f.clone();
         Box::pin(async move {
@@ -170,12 +211,27 @@ where
                 // what a browser gets when it GETs a gRPC path
                 return Ok(unsupported_media_type());
             }
-            match decode::<Req>(req).await {
-                Ok(msg) => match f(msg).await {
-                    Ok(out) => Ok(reply(&out)),
-                    Err(e) => Ok(status_for(&e)),
+            let ctx = GrpcContext::from_headers(req.headers());
+            let deadline = ctx.deadline();
+
+            let work = async move {
+                match decode::<Req>(req).await {
+                    Ok(msg) => match f(ctx, msg).await {
+                        Ok(out) => reply(&out),
+                        Err(e) => status_for(&e),
+                    },
+                    Err(e) => status(code::INVALID_ARGUMENT, &e.to_string()),
+                }
+            };
+
+            // The caller's deadline bounds the handler, so work stops when
+            // the caller stops waiting rather than running on unwatched.
+            match deadline {
+                Some(at) => match tokio::time::timeout_at(at.into(), work).await {
+                    Ok(res) => Ok(res),
+                    Err(_) => Ok(status(code::DEADLINE_EXCEEDED, "deadline exceeded")),
                 },
-                Err(e) => Ok(status(code::INVALID_ARGUMENT, &e.to_string())),
+                None => Ok(work.await),
             }
         })
     }
@@ -191,8 +247,8 @@ fn status_for(e: &Error) -> ToxiResponse {
         Error::NotFound(m) => status(code::NOT_FOUND, m),
         Error::BadRequest(m) => status(code::INVALID_ARGUMENT, m),
         Error::ServiceUnavailable(m) => status(code::UNAVAILABLE, m),
-        Error::Unauthorized(_) => status(16, "unauthenticated"),
-        Error::Forbidden(_) => status(7, "permission denied"),
+        Error::Unauthorized(_) => status(code::UNAUTHENTICATED, "unauthenticated"),
+        Error::Forbidden(_) => status(code::PERMISSION_DENIED, "permission denied"),
         other => {
             log::error!("grpc handler failed: {other}");
             status(code::INTERNAL, "internal error")
@@ -283,6 +339,78 @@ mod tests {
             .unwrap();
         assert_eq!(trailers.get("grpc-status").unwrap(), "13");
         assert_eq!(trailers.get("grpc-message").unwrap(), "internal error");
+    }
+
+    #[tokio::test]
+    async fn a_handler_is_cut_off_at_the_caller_s_deadline() {
+        use http_body_util::BodyExt;
+
+        let handler = unary_ctx(|_ctx: GrpcContext, _req: Sum| async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            Result::Ok(Sum { a: 1, b: 2 })
+        });
+
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/x.Y/Z")
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .header("grpc-timeout", "80m")
+            .body(Body::Full(Some(encode_frame(&Sum { a: 1, b: 2 }))))
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let res = handler(req).await.unwrap();
+        let trailers = res
+            .into_inner()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .trailers()
+            .cloned()
+            .unwrap();
+
+        assert_eq!(
+            trailers.get("grpc-status").unwrap(),
+            code::DEADLINE_EXCEEDED.to_string().as_str()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(800),
+            "the handler ran for {:?} past a 80ms deadline",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_handler_with_no_deadline_on_the_call_runs_to_completion() {
+        use http_body_util::BodyExt;
+
+        let handler = unary_ctx(|ctx: GrpcContext, req: Sum| async move {
+            assert!(ctx.deadline().is_none());
+            Result::Ok(Sum {
+                a: req.a + req.b,
+                b: 0,
+            })
+        });
+
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/x.Y/Z")
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .body(Body::Full(Some(encode_frame(&Sum { a: 7, b: 9 }))))
+            .unwrap();
+
+        let collected = handler(req)
+            .await
+            .unwrap()
+            .into_inner()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(collected.trailers().unwrap().get("grpc-status").unwrap(), "0");
+        let out: Sum = decode_frame(&collected.to_bytes()).unwrap();
+        assert_eq!(out.a, 16);
     }
 
     #[test]
