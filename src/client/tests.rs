@@ -322,3 +322,83 @@ async fn a_streamed_body_can_carry_the_deadline_and_fails_rather_than_hanging() 
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn the_callee_is_told_how_long_the_call_has_left() {
+    use std::sync::Mutex;
+
+    let seen: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sink = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let sink = sink.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                *sink.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = sock.write_all(&ok_body("{}")).await;
+            });
+        }
+    });
+
+    let client = Client::builder()
+        .timeout(Duration::from_millis(900))
+        .build()
+        .unwrap();
+    let _ = client.get(&format!("http://{addr}/x")).send().await.unwrap();
+
+    let head = seen.lock().unwrap().to_lowercase();
+    let line = head
+        .lines()
+        .find(|l| l.starts_with("grpc-timeout:"))
+        .unwrap_or_else(|| panic!("no deadline on the wire:\n{head}"));
+    let value = line.split_once(':').unwrap().1.trim();
+    let left = crate::deadline::parse_timeout(value).unwrap_or_else(|| panic!("{value:?}"));
+    assert!(
+        left <= Duration::from_millis(900) && left > Duration::from_millis(600),
+        "{left:?}"
+    );
+
+    // and a caller who set one keeps it
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let _ = client
+        .get(&format!("http://{addr}/x"))
+        .header("grpc-timeout", "40m")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        seen.lock().unwrap().to_lowercase().contains("grpc-timeout: 40m"),
+        "{}",
+        seen.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn turning_propagation_off_sends_nothing() {
+    use std::sync::Mutex;
+
+    let seen: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sink = seen.clone();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap_or(0);
+        *sink.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+        let _ = sock.write_all(&ok_body("{}")).await;
+    });
+
+    let client = Client::builder().no_deadline_propagation().build().unwrap();
+    let _ = client.get(&format!("http://{addr}/x")).send().await.unwrap();
+    assert!(!seen.lock().unwrap().to_lowercase().contains("grpc-timeout"));
+}

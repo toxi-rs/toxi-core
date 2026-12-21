@@ -1,4 +1,4 @@
-//! `grpc-timeout`, the header that carries a deadline across a hop.
+//! The deadline that crosses a hop.
 //!
 //! A deadline set at the edge is only worth anything if the service three
 //! hops in knows about it. Without it the edge gives up, the caller sees an
@@ -6,11 +6,22 @@
 //! waiting for, which is how a slow dependency takes down everything in
 //! front of it.
 //!
+//! The header is `grpc-timeout` whatever the protocol underneath. gRPC
+//! defined it, every gRPC server already honours it, and a mesh is rarely
+//! all one protocol: an HTTP gateway in front of a gRPC service has the
+//! same deadline to pass on and nothing else standard to pass it in. A
+//! server that does not know the header ignores it.
+//!
 //! The wire format is up to eight digits and a unit character: `H` hours,
 //! `M` minutes, `S` seconds, `m` milliseconds, `u` microseconds, `n`
 //! nanoseconds.
 
 use std::time::Duration;
+
+use http::HeaderMap;
+
+/// The header a deadline travels in.
+pub const DEADLINE_HEADER: &str = "grpc-timeout";
 
 /// Render a duration as a `grpc-timeout` value.
 ///
@@ -56,6 +67,14 @@ pub fn parse_timeout(value: &str) -> Option<Duration> {
         _ => return None,
     };
     Some(d)
+}
+
+/// How long the caller of this request is still prepared to wait.
+pub fn remaining_from_headers(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .get(DEADLINE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_timeout)
 }
 
 #[cfg(test)]

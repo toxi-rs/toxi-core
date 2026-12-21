@@ -19,7 +19,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
-use super::timeout::{encode_timeout, parse_timeout};
+use crate::deadline::{encode_timeout, parse_timeout};
 use super::{code, decode_frame, encode_frame};
 use crate::error::{Error, Result};
 

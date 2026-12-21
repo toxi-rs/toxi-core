@@ -25,6 +25,7 @@ pub struct ClientBuilder {
     retry: Option<RetryPolicy>,
     breaker: Option<Arc<CircuitBreaker>>,
     default_headers: HeaderMap,
+    propagate_deadline: bool,
 }
 
 impl Default for ClientBuilder {
@@ -40,6 +41,7 @@ impl Default for ClientBuilder {
             retry: None,
             breaker: None,
             default_headers: HeaderMap::new(),
+            propagate_deadline: true,
         }
     }
 }
@@ -129,6 +131,18 @@ impl ClientBuilder {
         self
     }
 
+    /// Stop telling the callee how long this call has left.
+    ///
+    /// On by default. The client sends the remaining deadline in
+    /// `grpc-timeout`, which is what makes a timeout at the edge stop the
+    /// work three services in rather than only the waiting in front of it.
+    /// A server that does not know the header ignores it; turn this off for
+    /// a third party that would rather not see it.
+    pub fn no_deadline_propagation(mut self) -> Self {
+        self.propagate_deadline = false;
+        self
+    }
+
     /// Shorthand for a `user-agent` default header.
     pub fn user_agent(self, ua: &str) -> Self {
         match HeaderValue::from_str(ua) {
@@ -173,6 +187,7 @@ impl ClientBuilder {
                 budget,
                 breaker: self.breaker,
                 default_headers: self.default_headers,
+                propagate_deadline: self.propagate_deadline,
             }),
         })
     }

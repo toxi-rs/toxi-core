@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use http::{HeaderMap, HeaderValue};
 
-use super::timeout::{encode_timeout, parse_timeout};
+use crate::deadline::{encode_timeout, parse_timeout, DEADLINE_HEADER};
 
 /// Metadata that follows a request across hops.
 ///
@@ -32,15 +32,36 @@ pub struct GrpcContext {
 }
 
 impl GrpcContext {
-    pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
+    /// Read the context out of a header map.
+    ///
+    /// `unary_ctx` does this for a gRPC handler. This is for the other
+    /// shape: an HTTP handler in front of a gRPC service, which has a
+    /// deadline and a request id to pass on and no gRPC request to read
+    /// them from.
+    pub fn from_headers(headers: &HeaderMap) -> Self {
         let deadline = headers
-            .get("grpc-timeout")
+            .get(DEADLINE_HEADER)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_timeout)
             .map(|d| Instant::now() + d);
         Self {
             metadata: headers.clone(),
             deadline,
+        }
+    }
+
+    /// The same, from a request of any kind.
+    pub fn from_request<B>(req: &http::Request<B>) -> Self {
+        Self::from_headers(req.headers())
+    }
+
+    /// A deadline this process is imposing, with no inbound call behind it.
+    ///
+    /// The edge of a mesh, where the deadline starts.
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self {
+            metadata: HeaderMap::new(),
+            deadline: Some(Instant::now() + timeout),
         }
     }
 
@@ -94,7 +115,7 @@ impl GrpcContext {
         }
         if let Some(left) = self.remaining() {
             if let Ok(v) = HeaderValue::from_str(&encode_timeout(left)) {
-                out.insert("grpc-timeout", v);
+                out.insert(DEADLINE_HEADER, v);
             }
         }
         out
@@ -119,10 +140,29 @@ mod tests {
         let out = ctx.outgoing();
         assert_eq!(out.get("x-request-id").unwrap(), "abc");
         // The next hop gets what is left, not the original.
-        let forwarded = parse_timeout(out.get("grpc-timeout").unwrap().to_str().unwrap()).unwrap();
+        let forwarded = parse_timeout(out.get(DEADLINE_HEADER).unwrap().to_str().unwrap()).unwrap();
         assert!(forwarded <= left);
         // A credential does not follow a request around by accident.
         assert!(out.get("authorization").is_none());
+    }
+
+    #[test]
+    fn an_http_handler_in_front_of_grpc_can_build_one() {
+        let req = http::Request::builder()
+            .uri("/shop")
+            .header("x-request-id", "abc")
+            .header("grpc-timeout", "750m")
+            .body(())
+            .unwrap();
+        let ctx = GrpcContext::from_request(&req);
+        assert_eq!(ctx.get("x-request-id"), Some("abc"));
+        assert!(ctx.remaining().unwrap() <= Duration::from_millis(750));
+
+        // and the edge, which has no inbound deadline to inherit
+        let edge = GrpcContext::with_timeout(Duration::from_millis(300));
+        let out = edge.outgoing();
+        assert!(parse_timeout(out.get(DEADLINE_HEADER).unwrap().to_str().unwrap()).unwrap()
+            <= Duration::from_millis(300));
     }
 
     #[test]
@@ -130,7 +170,7 @@ mod tests {
         let ctx = GrpcContext::from_headers(&HeaderMap::new());
         assert!(ctx.deadline().is_none());
         assert!(!ctx.expired());
-        assert!(ctx.outgoing().get("grpc-timeout").is_none());
+        assert!(ctx.outgoing().get(DEADLINE_HEADER).is_none());
     }
 
     #[test]

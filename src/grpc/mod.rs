@@ -20,11 +20,10 @@ use crate::types::{Body, ToxiRequest, ToxiResponse};
 mod client;
 mod context;
 pub mod health;
-mod timeout;
 
 pub use client::{GrpcClient, GrpcStatus};
 pub use context::{GrpcContext, PROPAGATED};
-pub use timeout::{encode_timeout, parse_timeout};
+pub use crate::deadline::{encode_timeout, parse_timeout};
 
 /// gRPC status codes, the ones a server actually returns.
 pub mod code {

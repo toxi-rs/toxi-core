@@ -57,6 +57,13 @@
 /// [`Application`] orchestrates the startup sequence: Config → Router → Middleware → Server.
 pub mod app;
 
+/// The deadline a call carries across a hop.
+///
+/// One header, `grpc-timeout`, whatever the protocol under it, so a
+/// deadline set at the edge reaches the service three hops in instead of
+/// leaving it working on an answer nobody is waiting for.
+pub mod deadline;
+
 /// Error types and the `Result` alias.
 ///
 /// [`Error`] covers common HTTP error conditions (400, 401, 403, 404, 405, 409, 422, 429, 500, 503)

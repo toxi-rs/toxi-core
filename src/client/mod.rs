@@ -107,6 +107,7 @@ use connect::Connector;
 use request::ReqBody;
 use retry::RetryBudget;
 
+use crate::deadline::{encode_timeout, DEADLINE_HEADER};
 use crate::error::Result;
 use crate::types::Body;
 
@@ -125,6 +126,7 @@ pub(crate) struct Inner {
     budget: Option<RetryBudget>,
     breaker: Option<Arc<CircuitBreaker>>,
     default_headers: HeaderMap,
+    propagate_deadline: bool,
 }
 
 /// A pooled HTTP client.
@@ -251,6 +253,16 @@ impl Client {
                 }
                 for (name, value) in &headers {
                     dst.append(name.clone(), value.clone());
+                }
+                // The callee gets the deadline this call is working to, so
+                // it stops when this process stops waiting. A caller that
+                // set its own keeps it.
+                if inner.propagate_deadline && !dst.contains_key(DEADLINE_HEADER) {
+                    if let Some(left) = left {
+                        if let Ok(v) = http::HeaderValue::from_str(&encode_timeout(left)) {
+                            dst.insert(DEADLINE_HEADER, v);
+                        }
+                    }
                 }
             }
             let req = match req.body(body.take()) {
