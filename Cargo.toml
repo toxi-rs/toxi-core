@@ -109,9 +109,10 @@ tls-ring = ["rustls/ring", "tokio-rustls/ring"]
 tls-aws-lc = ["rustls/aws-lc-rs", "tokio-rustls/aws-lc-rs"]
 http3 = ["h3", "quinn", "h3-quinn"]
 
-# unary gRPC framing + status trailers over the HTTP/2 server
-# The client half of hyper comes with it: a service that serves gRPC is
-# usually calling one too.
+# gRPC framing, status trailers and server reflection over the HTTP/2
+# server, plus the client half of all four call shapes. hyper's client and
+# the Mozilla root set come with it: a service that serves gRPC is usually
+# calling one too, and often over TLS.
 grpc = ["dep:prost", "hyper/client", "dep:webpki-roots"]
 
 # multipart/form-data uploads, streamed field by field

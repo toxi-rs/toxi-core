@@ -1,0 +1,2 @@
+# protoc output, not text
+*.pb binary
