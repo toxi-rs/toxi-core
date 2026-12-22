@@ -46,3 +46,8 @@ jobs:
 
       - name: Test
         run: cargo test --features ws,grpc,multipart,client,lambda
+
+      # aws-lc-rs and ring both on is the combination where rustls cannot
+      # infer a provider, and it is the one an HTTP/3 server hits first.
+      - name: Test HTTP/3 against the other crypto provider
+        run: cargo test --no-default-features --features http3,tls-aws-lc --test http3_tls

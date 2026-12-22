@@ -200,9 +200,12 @@ pub fn create_tls_config(cert_pem: &str, key_pem: &str) -> Result<ServerConfig> 
         return Err(crate::error::Error::InternalServerError("No private keys found".to_string()));
     }
 
-    // same deliberate exception as tls.rs: ring over a C toolchain
-    #[allow(deprecated)]
-    let mut config = ServerConfig::builder()
+    // Naming the provider rather than letting rustls infer it from crate
+    // features: with tls-aws-lc on, both are enabled and the inference
+    // panics instead of choosing.
+    let mut config = ServerConfig::builder_with_provider(crate::tls::default_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?
         .with_no_client_auth()
         .with_single_cert(cert_chain, rustls::pki_types::PrivateKeyDer::Pkcs8(keys.remove(0)))
         .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;

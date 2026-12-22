@@ -57,7 +57,9 @@ async fn try_negotiate(addr: std::net::SocketAddr, alpn: &[&str]) -> Result<Opti
     for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
         roots.add(cert.unwrap()).unwrap();
     }
-    let mut config = ClientConfig::builder()
+    let mut config = ClientConfig::builder_with_provider(toxi_core::tls::default_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
@@ -181,7 +183,9 @@ async fn the_tls_listener_applies_cors() {
     for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
         roots.add(cert.unwrap()).unwrap();
     }
-    let mut config = ClientConfig::builder()
+    let mut config = ClientConfig::builder_with_provider(toxi_core::tls::default_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
