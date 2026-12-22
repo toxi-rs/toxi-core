@@ -64,6 +64,13 @@ pub mod app;
 /// leaving it working on an answer nobody is waiting for.
 pub mod deadline;
 
+/// The trace id a request carries across a hop.
+///
+/// W3C `traceparent`: read it when the caller sent one, mint one when
+/// nobody did, and hand the next hop its own span. Propagation only, no
+/// collector and no extra dependency.
+pub mod trace;
+
 /// Error types and the `Result` alias.
 ///
 /// [`Error`] covers common HTTP error conditions (400, 401, 403, 404, 405, 409, 422, 429, 500, 503)
@@ -156,7 +163,7 @@ pub mod multipart;
 pub use error::{AnyError, AnyResult, Error, Result};
 
 /// Common request extractors.
-pub use extract::{FromRequest, Json, Path, Query, State, Form, Cookies, RawBody, WebSocketUpgrade, PathParams};
+pub use extract::{FromRequest, Json, Path, Query, State, Form, Cookies, RawBody, Trace, WebSocketUpgrade, PathParams};
 pub use addr::ListenAddr;
 pub use json::Value;
 pub use params::{ParamValue, Params};

@@ -127,6 +127,7 @@ pub(crate) struct Inner {
     breaker: Option<Arc<CircuitBreaker>>,
     default_headers: HeaderMap,
     propagate_deadline: bool,
+    propagate_trace: bool,
 }
 
 /// A pooled HTTP client.
@@ -197,11 +198,16 @@ impl Client {
         &self,
         method: Method,
         uri: Uri,
-        headers: HeaderMap,
+        mut headers: HeaderMap,
         mut body: ReqBody,
         timeout: Option<Duration>,
     ) -> std::result::Result<ClientResponse, ClientError> {
         let inner = &self.inner;
+        // Once, not per attempt: a retried call is one call and reads as
+        // one trace.
+        if inner.propagate_trace {
+            crate::trace::ensure_traceparent(&mut headers);
+        }
         let url = uri.to_string();
         let host = uri.authority().map(|a| a.as_str().to_string()).unwrap_or_default();
 

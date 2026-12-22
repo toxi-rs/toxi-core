@@ -547,3 +547,27 @@ mod tests {
         assert_eq!(&read_body(&mut req).await.unwrap()[..], b"aaaabbbb");
     }
 }
+
+/// The trace this request belongs to.
+///
+/// Built from the `traceparent` header when the caller sent one and minted
+/// when nobody did, so a handler always has a trace id to log and a
+/// [`TraceContext::apply`](crate::trace::TraceContext::apply) to put on
+/// whatever it calls next.
+///
+/// Built on demand rather than stashed on every request, so a handler that
+/// does not ask pays nothing.
+///
+/// ```rust,ignore
+/// async fn handler(Trace(trace): Trace) -> Result<Response> {
+///     log::info!(target: "shop", "trace={} checkout", trace.trace_id());
+///     Ok(json!({ "ok": true }))
+/// }
+/// ```
+pub struct Trace(pub crate::trace::TraceContext);
+
+impl FromRequest for Trace {
+    async fn from_request(req: &mut ToxiRequest) -> Result<Self> {
+        Ok(Trace(crate::trace::TraceContext::from_headers(req.headers())))
+    }
+}

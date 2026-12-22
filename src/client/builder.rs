@@ -26,6 +26,7 @@ pub struct ClientBuilder {
     breaker: Option<Arc<CircuitBreaker>>,
     default_headers: HeaderMap,
     propagate_deadline: bool,
+    propagate_trace: bool,
 }
 
 impl Default for ClientBuilder {
@@ -42,6 +43,7 @@ impl Default for ClientBuilder {
             breaker: None,
             default_headers: HeaderMap::new(),
             propagate_deadline: true,
+            propagate_trace: true,
         }
     }
 }
@@ -143,6 +145,17 @@ impl ClientBuilder {
         self
     }
 
+    /// Stop putting a `traceparent` on calls that do not already carry one.
+    ///
+    /// On by default. A call made inside a handler usually inherits one
+    /// through `GrpcContext::outgoing`; a call made with no inbound request
+    /// behind it gets a fresh trace rather than none, so the two sides of
+    /// the hop can still be lined up in a log.
+    pub fn no_trace_propagation(mut self) -> Self {
+        self.propagate_trace = false;
+        self
+    }
+
     /// Shorthand for a `user-agent` default header.
     pub fn user_agent(self, ua: &str) -> Self {
         match HeaderValue::from_str(ua) {
@@ -188,6 +201,7 @@ impl ClientBuilder {
                 breaker: self.breaker,
                 default_headers: self.default_headers,
                 propagate_deadline: self.propagate_deadline,
+                propagate_trace: self.propagate_trace,
             }),
         })
     }
