@@ -173,6 +173,11 @@ where
     /// stays on the core that accepted it. Defaults to one per core where the
     /// platform supports it; `workers(1)` goes back to a single accept loop on
     /// the surrounding runtime.
+    ///
+    /// Per listener, not per process: this and every other listener in the
+    /// process each default to one per core, so they multiply. A worker is
+    /// a serving thread as well as an accepting one, since a connection's
+    /// task runs on the runtime that accepted it.
     pub fn workers(mut self, count: usize) -> Self {
         self.workers = Some(count.max(1));
         self
