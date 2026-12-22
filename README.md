@@ -27,7 +27,7 @@ async fn main() -> Result<()> {
 ```
 
 A handler is an async function whose arguments are extractors: `Json<T>`,
-`Path<T>`, `Query<T>`, `State<T>`, `Form<T>`, `Cookies`, `Body`,
+`Path<T>`, `Query<T>`, `State<T>`, `Form<T>`, `Cookies`, `Body`, `Trace`,
 `WebSocketUpgrade`, up to twelve of them. `Server::listen` takes anything
 that looks like an address, so `listen("127.0.0.1:3000")`, `listen(3000)` and
 `listen((Ipv4Addr::LOCALHOST, 3000))` all work.
@@ -44,8 +44,19 @@ C toolchain.
 
 `grpc` is new in 4.0.0 and off by default. `grpc::unary` wraps an async
 `fn(Req) -> Result<Res>` into a handler `router.post` takes, over the
-existing HTTP/2 paths, pulling in prost and nothing else. Unary only: no
-streaming, no reflection, no tonic.
+existing HTTP/2 paths, pulling in prost and nothing else. The other three
+call shapes are `grpc::server_stream`, `grpc::client_stream` and
+`grpc::bidi_stream`. `GrpcClient` is the calling half, cleartext h2 inside a
+cluster or TLS across a boundary, with `unary`, `server_stream` and `bidi`.
+`grpc::ServerReflection` serves `grpc.reflection.v1.ServerReflection` from a
+`FileDescriptorSet`, so `grpcurl` works against a Toxi server with no
+`.proto` in hand. No tonic.
+
+`trace` is always compiled and needs no feature. `TraceContext` reads the
+W3C `traceparent` a request arrived with, mints one when the caller sent
+none, and gives the next hop this service's own span. Both clients put it on
+every call and the `Trace` extractor is how a handler reads it. Propagation
+only: no collector, no OpenTelemetry, no extra dependency.
 
 `http3` is off by default and is deliberately not in the facade's `full`,
 because quinn and h3 dominate a cold build. It works correctly as of 4.0.0
