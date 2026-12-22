@@ -76,9 +76,9 @@ async fn try_negotiate(addr: std::net::SocketAddr, alpn: &[&str]) -> Result<Opti
     }
 }
 
-/// src/tls.rs only turns ALPN on for HttpVersion::Auto, so a listener asked
-/// for HTTP/2 advertises nothing and no real client can negotiate h2 on it,
-/// while the server goes on to speak HTTP/2 frames anyway.
+/// A listener that speaks one version advertises that one. An h2 client
+/// refuses a handshake that offers nothing, and gRPC over TLS depends on
+/// this: without h2 the call has nowhere to put its trailers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_http2_tls_listener_advertises_h2_over_alpn() {
     if !have_certs() {
