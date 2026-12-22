@@ -1,4 +1,76 @@
 //! The request router.
+//!
+//! [`Router`] holds a prefix tree over path segments. A request walks one
+//! node per segment whatever the size of the table, so dispatch does not
+//! get slower as an application grows.
+//!
+//! ```rust
+//! use toxi_core::{Path, Response, Result, Router};
+//!
+//! async fn index() -> Result<Response> { Ok(Response::text("index")) }
+//! async fn show(Path(id): Path<u64>) -> Result<Response> { Ok(Response::text(id.to_string())) }
+//! async fn files(Path(rest): Path<String>) -> Result<Response> { Ok(Response::text(rest)) }
+//!
+//! let mut router = Router::new();
+//! router.get("/posts", index);
+//! router.get("/posts/:id", show);
+//! router.get("/static/*path", files);
+//! ```
+//!
+//! `get`, `post`, `put`, `delete` and `patch` are the registration methods.
+//! There is no `head`: a `HEAD` is served by the `GET` handler for the same
+//! path, and the codec sends the head without the body.
+//!
+//! ## What wins
+//!
+//! A literal segment beats a `:param`, and a `:param` beats a `*` catch-all,
+//! whatever order they were registered in, with backtracking when the more
+//! specific branch turns out to be a dead end. So `/users/me` is reachable
+//! even when `/users/:id` was registered first. A `:param` matches exactly
+//! one non-empty segment; a `*` has to be the last segment and takes the
+//! whole remainder, slashes included. Registering the same method and path
+//! twice keeps the last one.
+//!
+//! A malformed pattern panics at registration: a `*` that is not last, or a
+//! `:` with no name. That is startup, not a request.
+//!
+//! ## Misses
+//!
+//! A path that exists under another method is a
+//! [`MethodNotAllowed`](crate::Error::MethodNotAllowed) naming the methods
+//! that would have worked, with `HEAD` listed whenever `GET` is. An
+//! `OPTIONS` with no handler of its own is a CORS preflight and gets a bare
+//! 204, with the headers added by the server from its
+//! [`CorsConfig`]. Anything else is a
+//! [`NotFound`](crate::Error::NotFound).
+//!
+//! ## State and middleware
+//!
+//! [`Router::with_state`] stores a value that the
+//! [`State<T>`](crate::State) extractor reads back. It is fixed before the
+//! first request and read without a lock, and a router that was never given
+//! any skips the per-request insert entirely.
+//!
+//! ```rust
+//! use toxi_core::{Response, Result, Router, State};
+//!
+//! #[derive(Clone)]
+//! struct Pool(u32);
+//!
+//! async fn show(State(pool): State<Pool>) -> Result<Response> {
+//!     Ok(Response::text(pool.0.to_string()))
+//! }
+//!
+//! let mut router = Router::new();
+//! router.with_state(Pool(7));
+//! router.get("/", show);
+//! ```
+//!
+//! [`Router::layer`] takes a `tower::Layer` whose output is an [`Endpoint`],
+//! applied to every route registered after it. A layer that changes the
+//! response body type cannot be one, so `tower-http`'s compression and CORS
+//! layers go around the whole router with `ServiceBuilder` instead. CORS
+//! specifically belongs on the server, where it reaches error responses too.
 
 use std::future::Future;
 use std::pin::Pin;

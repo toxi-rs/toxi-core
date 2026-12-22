@@ -1,3 +1,75 @@
+//! Building a response.
+//!
+//! [`Response`](crate::Response) is a newtype over `http::Response<Body>`
+//! that derefs to the inner response, so anything the `http` crate offers is
+//! still there. The constructors cover the common shapes and every one of
+//! them sets `server: Toxi/<version>`.
+//!
+//! ```rust
+//! use toxi_core::{Response, StatusCode};
+//!
+//! let a = Response::text("plain");
+//! let b = Response::html("<h1>hi</h1>");
+//! let c = Response::json(serde_json::json!({ "ok": true }));
+//! let d = Response::no_content();
+//! let e = Response::json(serde_json::json!({ "ready": false }))
+//!     .with_status(StatusCode::SERVICE_UNAVAILABLE);
+//!
+//! assert_eq!(a.headers()["content-type"], "text/plain");
+//! assert_eq!(d.status(), StatusCode::NO_CONTENT);
+//! assert_eq!(e.status(), StatusCode::SERVICE_UNAVAILABLE);
+//! ```
+//!
+//! [`with_status`](crate::Response::with_status) is how a deliberate non-2xx
+//! keeps its body. Returning an [`Error`] instead logs it and replaces the
+//! body with [`error_body`](crate::error::error_body).
+//!
+//! ## Bodies that are not bytes yet
+//!
+//! [`Response::stream`](crate::Response::stream) sends the head as soon as
+//! the handler returns and frames whatever follows as chunks. Nothing is
+//! buffered on the way out, so an endless body is fine and a 400 MB export
+//! does not become 400 MB of resident memory.
+//!
+//! ```rust
+//! use toxi_core::{Body, BodyError, Response, Result};
+//!
+//! async fn export(rows: Vec<std::result::Result<String, std::io::Error>>) -> Result<Response> {
+//!     let (tx, body) = Body::channel();
+//!     tokio::spawn(async move {
+//!         for row in rows {
+//!             match row {
+//!                 Ok(row) => {
+//!                     if tx.send(row).await.is_err() {
+//!                         return; // the client hung up
+//!                     }
+//!                 }
+//!                 Err(e) => return tx.abort(BodyError::new(e)).await,
+//!             }
+//!         }
+//!     });
+//!     Ok(Response::stream("text/csv", body))
+//! }
+//! ```
+//!
+//! The channel is bounded at sixteen chunks, so a reader that stops reading
+//! stops the producer rather than queueing the export in memory.
+//! [`Body::channel_with_depth`](crate::Body::channel_with_depth) picks
+//! another depth, [`Body::from_stream`](crate::Body::from_stream) takes a
+//! `Stream` instead of a sender, and
+//! [`Body::fail`](crate::Body::fail) is a body that is only a failure.
+//!
+//! [`BodySender::abort`](crate::BodySender::abort) and an `Err` item from
+//! `from_stream` both end the body as a failure: the chunked terminator is
+//! withheld and the connection closes, so the client sees a truncated
+//! transfer rather than a short but complete one. Dropping the sender ends
+//! it cleanly.
+//!
+//! [`Response::event_stream`](crate::Response::event_stream) is the same
+//! thing with `text/event-stream`, `cache-control: no-cache` and
+//! `x-accel-buffering: no`, the last of which is what stops nginx holding
+//! every event until the stream ends.
+
 use crate::types::ToxiResponse;
 use crate::error::Error;
 use bytes::Bytes;

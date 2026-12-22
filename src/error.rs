@@ -1,3 +1,72 @@
+//! What a handler returns when it cannot answer, and what the caller is told
+//! about it.
+//!
+//! [`Error`] is the framework's own error. Each variant carries a status:
+//! 400, 401, 403, 404, 405, 409, 413, 422, 429, 500 and 503, plus
+//! [`Error::Foreign`] which carries whatever status
+//! [`Error::with_status`] was given. [`Error::status_code`] is the mapping.
+//!
+//! ```rust
+//! use toxi_core::{Error, StatusCode};
+//!
+//! assert_eq!(Error::NotFound("widget".into()).status_code(), StatusCode::NOT_FOUND);
+//! assert_eq!(Error::Validation("empty".into()).status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+//! assert!(Error::RateLimited("slow down".into()).is_client_error());
+//! ```
+//!
+//! A handler is not limited to it. It may return a bare `Response`, or
+//! `Result<Response, E>` for any `E: Into<Error>`, and
+//! [`AnyResult<Response>`](AnyResult) accepts every
+//! `std::error::Error + Send + Sync + 'static` with no conversion written
+//! anywhere. An [`AnyError`] answers 500, except that a Toxi [`Error`] put
+//! through it keeps its own status.
+//!
+//! ```rust
+//! use toxi_core::{AnyResult, Response};
+//!
+//! #[derive(Debug, thiserror::Error)]
+//! #[error("the pool timed out")]
+//! struct PoolTimeout;
+//!
+//! async fn show() -> AnyResult<Response> {
+//!     let answer: std::result::Result<&str, PoolTimeout> = Err(PoolTimeout);
+//!     let row = answer?; // not a Toxi error, and no From impl in sight
+//!     Ok(Response::text(row))
+//! }
+//! ```
+//!
+//! ## What reaches the client
+//!
+//! [`error_body`] is the one place that renders an error, and both the
+//! HTTP/1.1 codec and the hyper paths call it, so the same failure reads
+//! the same whichever protocol asked. [`client_message`] decides what goes
+//! in it.
+//!
+//! A 4xx keeps its message, because the caller is the one who has to act on
+//! it. A 5xx carries the status and nothing else: the detail is already on
+//! its way to the log, and a connection string or an internal host name in
+//! a response body is somebody's first foothold.
+//!
+//! ```rust
+//! use toxi_core::Error;
+//! use toxi_core::error::{error_body, in_development};
+//!
+//! let shown = String::from_utf8(error_body(&Error::BadRequest("name is empty".into()))).unwrap();
+//! assert!(shown.contains("name is empty"));
+//!
+//! if !in_development() {
+//!     let hidden = Error::InternalServerError("postgres://user:pw@db:5432".into());
+//!     assert_eq!(
+//!         String::from_utf8(error_body(&hidden)).unwrap(),
+//!         r#"{"error":"Internal Server Error"}"#
+//!     );
+//! }
+//! ```
+//!
+//! The detail comes back only when `TOXI_ENV=development`. Unset means
+//! production, so a deployment that sets no environment is the one that
+//! says least. [`in_development`] reads the variable once per process.
+
 use thiserror::Error;
 
 /// Error type for Toxi applications.

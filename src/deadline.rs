@@ -25,8 +25,9 @@ pub const DEADLINE_HEADER: &str = "grpc-timeout";
 
 /// Render a duration as a `grpc-timeout` value.
 ///
-/// Milliseconds unless the number would not fit in eight digits, which is
-/// about 27 hours.
+/// The finest unit whose number still fits in the eight digits the wire
+/// format allows, so a short deadline goes out in nanoseconds and a long
+/// one moves up through microseconds, milliseconds, seconds and minutes.
 pub fn encode_timeout(d: Duration) -> String {
     const MAX: u128 = 99_999_999;
     let nanos = d.as_nanos();

@@ -1,3 +1,57 @@
+//! The typed arguments a handler takes.
+//!
+//! Each one implements [`FromRequest`] and runs in the order it is declared,
+//! so an extractor that reads the body has to be the only one that does. The
+//! built-in set:
+//!
+//! | Extractor | Reads | Fails with |
+//! | --- | --- | --- |
+//! | [`Path<T>`](Path) | the segments the route captured | 400 |
+//! | [`Query<T>`](Query) | the query string, through `serde_urlencoded` | 400 |
+//! | [`Json<T>`](Json) | the body as JSON | 400, or 413 past the body limit |
+//! | [`Form<T>`](Form) | the body as `application/x-www-form-urlencoded` | 400 |
+//! | [`RawBody<T>`](RawBody) | the body as `String`, `Bytes` or `Vec<u8>` | 400 or 413 |
+//! | [`Cookies`] | the `Cookie` header | never |
+//! | [`State<T>`](State) | whatever `Router::with_state` was given | 500 |
+//! | [`Trace`] | the W3C `traceparent`, minting one when absent | never |
+//! | [`WebSocketUpgrade`] | the upgrade handshake, behind `ws` | 400 |
+//!
+//! `Path<T>` deserializes from the captured segments as strings, so
+//! `Path<String>` on `/docs/:version` hands back `"3.2"` rather than a
+//! number, and a single scalar works on a single-parameter route:
+//!
+//! ```rust
+//! use toxi_core::{Path, Response, Result, Router};
+//!
+//! async fn show(Path(id): Path<i64>) -> Result<Response> {
+//!     Ok(Response::text(id.to_string()))
+//! }
+//!
+//! let mut router = Router::new();
+//! router.get("/boards/:id", show);
+//! ```
+//!
+//! `RawBody<Bytes>` hands the body over without copying it. `RawBody<Vec<u8>>`
+//! copies.
+//!
+//! ## Writing one
+//!
+//! ```rust
+//! use toxi_core::{Error, FromRequest, Request, Result};
+//!
+//! struct ApiKey(String);
+//!
+//! impl FromRequest for ApiKey {
+//!     async fn from_request(req: &mut Request) -> Result<Self> {
+//!         req.headers()
+//!             .get("x-api-key")
+//!             .and_then(|v| v.to_str().ok())
+//!             .map(|v| ApiKey(v.to_string()))
+//!             .ok_or_else(|| Error::Unauthorized("no api key".into()))
+//!     }
+//! }
+//! ```
+
 use crate::error::{Error, Result};
 use crate::types::{ToxiRequest, ToxiResponse as Response};
 use serde::de::DeserializeOwned;
@@ -492,62 +546,6 @@ impl FromRequest for WebSocketUpgrade {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use bytes::Bytes;
-
-    /// A body that arrives in several frames, which is what hyper hands over
-    /// for a chunked upload. The codec path always produces one frame, so
-    /// without this the multi-frame branch is never exercised.
-    fn in_frames(chunks: &[&'static [u8]]) -> ToxiRequest {
-        use http_body_util::{BodyExt, StreamBody};
-        use http_body::Frame;
-
-        let frames: Vec<std::result::Result<Frame<Bytes>, crate::types::BodyError>> = chunks
-            .iter()
-            .map(|c| Ok(Frame::data(Bytes::from_static(c))))
-            .collect();
-        let stream = StreamBody::new(futures_util::stream::iter(frames));
-        http::Request::new(crate::types::Body::Boxed(stream.boxed()))
-    }
-
-    #[tokio::test]
-    async fn one_frame_comes_back_whole() {
-        let mut req = in_frames(&[b"hello world"]);
-        assert_eq!(&read_body(&mut req).await.unwrap()[..], b"hello world");
-    }
-
-    #[tokio::test]
-    async fn several_frames_are_joined_in_order() {
-        let mut req = in_frames(&[b"hel", b"lo ", b"world"]);
-        assert_eq!(&read_body(&mut req).await.unwrap()[..], b"hello world");
-    }
-
-    #[tokio::test]
-    async fn an_empty_body_is_empty_not_an_error() {
-        let mut req = in_frames(&[]);
-        assert!(read_body(&mut req).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn the_limit_counts_every_frame_not_just_the_last() {
-        let mut req = in_frames(&[b"aaaa", b"bbbb", b"cccc"]);
-        req.extensions_mut().insert(BodyLimit(8));
-        assert!(matches!(
-            read_body(&mut req).await,
-            Err(Error::PayloadTooLarge(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_body_inside_the_limit_is_served() {
-        let mut req = in_frames(&[b"aaaa", b"bbbb"]);
-        req.extensions_mut().insert(BodyLimit(8));
-        assert_eq!(&read_body(&mut req).await.unwrap()[..], b"aaaabbbb");
-    }
-}
-
 /// The trace this request belongs to.
 ///
 /// Built from the `traceparent` header when the caller sent one and minted
@@ -571,3 +569,7 @@ impl FromRequest for Trace {
         Ok(Trace(crate::trace::TraceContext::from_headers(req.headers())))
     }
 }
+
+#[cfg(test)]
+#[path = "extract_tests.rs"]
+mod tests;

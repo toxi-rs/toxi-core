@@ -1,54 +1,85 @@
 //! # Toxi Core
 //!
-//! The foundational HTTP kernel and routing engine for the **Toxi** framework.
+//! The HTTP server and the router. Everything else in Toxi is built on this.
 //!
-//! `toxi-core` provides everything needed to build high-performance HTTP services:
-//! a prefix-tree router with typed extractors, an HTTP/1.1 and HTTP/2 server,
-//! TLS/HTTPS support with ALPN negotiation, middleware composition via Tower,
-//! and a rich set of response helpers.
+//! A prefix-tree router, typed extractors, Toxi's own HTTP/1.1 codec with
+//! hyper behind it for HTTP/2 and upgrades, TLS, HTTP/3, streaming response
+//! bodies, WebSocket, multipart uploads, a pooled HTTP client, a gRPC client
+//! and server, W3C trace propagation and an AWS Lambda runtime. Most of that
+//! is behind a feature flag; a default build is the first three.
 //!
-//! ## Architecture
-//!
-//! ```text
-//! ┌─────────────┐     ┌──────────────┐     ┌──────────────┐
-//! │   Client     │────▶│    Server     │────▶│   Router     │
-//! │  (HTTP/WS)   │     │  (hyper)      │     │  (routes)    │
-//! └─────────────┘     └──────────────┘     └──────┬───────┘
-//!                                                  │
-//!                                          ┌───────▼───────┐
-//!                                          │   Handler     │
-//!                                          │  (extractors) │
-//!                                          └───────────────┘
-//! ```
-//!
-//! ## Quick Start
+//! ## The smallest server
 //!
 //! ```rust,no_run
-//! use toxi_core::*;
-//! use toxi_config::Config;
+//! use toxi_core::{Response, Result, Router, Server};
 //!
-//! async fn hello(_req: Request) -> Result<Response> {
-//!     Ok(Response::text("Hello from Toxi!"))
+//! async fn hello() -> Result<Response> {
+//!     Ok(Response::text("Hello, Toxi!"))
 //! }
 //!
-//! # async fn run() -> Result<()> {
-//! let mut app = Application::new(Config::default());
-//! app.router_mut().get("/", hello);
-//! app.run().await
-//! # }
+//! #[tokio::main]
+//! async fn main() -> Result<()> {
+//!     let mut router = Router::new();
+//!     router.get("/", hello);
+//!     Server::new(router).listen(8080).await
+//! }
 //! ```
 //!
-//! ## Key Concepts
+//! [`Server::listen`] takes anything that reads like an address, so `8080`,
+//! `"0.0.0.0:8080"`, `"localhost:3000"` and a `SocketAddr` all work. See
+//! [`ListenAddr`]. [`Server::run`] takes the address from `toxi.toml` and the
+//! environment instead.
 //!
-//! - **Extractors**: Types implementing [`FromRequest`] that pull typed data from requests
-//!   (`Json<T>`, `Path<T>`, `Query<T>`, `State<T>`, etc.)
-//! - **Handlers**: Async functions whose parameters are extractors, up to 12.
-//!   Past twelve, bundle several into one type that implements
-//!   [`FromRequest`] and take that instead
-//! - **Middleware**: Tower-compatible layers applied via [`Router::layer`] or
-//!   [`Server::with_cors`]
-//! - **HTTP/2**: Server supports HTTP/2 via ALPN when TLS is enabled, or via
-//!   [`Server::with_http_version`]
+//! ## How a request travels
+//!
+//! A connection is accepted by one of the per-core accept loops in
+//! [`server::accept`](server), which share the address through SO_REUSEPORT.
+//! With the `h1` feature on, Toxi's own codec reads the head; an HTTP/2
+//! preface or anything carrying `Upgrade` is replayed into hyper instead.
+//! The request reaches [`Router::handle`], which walks the prefix tree one
+//! path segment at a time, stores the captured parameters in the request
+//! extensions and calls the handler. The handler's arguments are extractors,
+//! each one a [`FromRequest`] implementation that runs in declaration order.
+//! What comes back is a [`Response`], framed with a content-length when the
+//! body is already bytes and as chunks when it is still being produced.
+//!
+//! ## Handlers
+//!
+//! A handler is an async function taking up to twelve extractors and
+//! returning either a [`Response`] or a `Result<Response, E>` for any `E`
+//! that converts into [`Error`]. Past twelve, bundle some of them into one
+//! type that implements [`FromRequest`].
+//!
+//! ```rust
+//! use toxi_core::{Json, Path, Query, Response, Result, Router};
+//! use serde::Deserialize;
+//!
+//! #[derive(Deserialize)]
+//! struct Page { limit: u32 }
+//!
+//! #[derive(Deserialize)]
+//! struct NewPost { title: String }
+//!
+//! async fn show(Path(id): Path<u64>, Query(page): Query<Page>) -> Result<Response> {
+//!     Ok(Response::json(serde_json::json!({ "id": id, "limit": page.limit })))
+//! }
+//!
+//! async fn create(Json(post): Json<NewPost>) -> Result<Response> {
+//!     Ok(Response::json(serde_json::json!({ "title": post.title })))
+//! }
+//!
+//! let mut router = Router::new();
+//! router.get("/posts/:id", show);
+//! router.post("/posts", create);
+//! ```
+//!
+//! ## Reading further
+//!
+//! The crate's own reference lives beside the source, under `docs/`:
+//! feature flags, routing and extractors, responses and bodies, the server
+//! builder and its operational behaviour, errors, gRPC, the HTTP client,
+//! WebSocket, multipart, Lambda, and the deadline and trace a call carries
+//! across a hop.
 
 // ── Module declarations ──────────────────────────────────────────────
 

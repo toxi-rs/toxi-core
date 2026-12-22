@@ -1,3 +1,56 @@
+//! Binding a port and serving what arrives on it.
+//!
+//! [`Server`] wraps anything that is a `tower::Service` from
+//! [`ToxiRequest`] to [`ToxiResponse`], which a [`Router`](crate::Router)
+//! is. Every setting is a builder method and every one has a default, so
+//! `Server::new(router).listen(8080)` is a complete server.
+//!
+//! ```rust,no_run
+//! use std::time::Duration;
+//! use toxi_core::{Response, Result, Router, Server};
+//!
+//! async fn hello() -> Result<Response> { Ok(Response::text("hi")) }
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<()> {
+//!     let mut router = Router::new();
+//!     router.get("/", hello);
+//!
+//!     Server::new(router)
+//!         .workers(4)
+//!         .max_connections(20_000)
+//!         .with_body_limit(2 * 1024 * 1024)
+//!         .with_body_idle_timeout(Duration::from_secs(15))
+//!         .with_write_idle_timeout(Duration::from_secs(30))
+//!         .drain_delay(Duration::from_secs(5))
+//!         .shutdown_timeout(Duration::from_secs(45))
+//!         .listen("0.0.0.0:8080")
+//!         .await
+//! }
+//! ```
+//!
+//! | Setting | Default |
+//! | --- | --- |
+//! | [`workers`](Server::workers) | one per core, per listener |
+//! | [`max_connections`](Server::max_connections) | derived, see [`limits::default_total_connections`] |
+//! | [`with_body_limit`](Server::with_body_limit) | 10 MB |
+//! | [`with_body_idle_timeout`](Server::with_body_idle_timeout) | 30 seconds |
+//! | [`with_write_idle_timeout`](Server::with_write_idle_timeout) | unset |
+//! | [`reuse_port`](Server::reuse_port) | on |
+//! | [`raise_file_limit`](Server::raise_file_limit) | on |
+//! | [`drain_delay`](Server::drain_delay) | zero |
+//! | [`shutdown_timeout`](Server::shutdown_timeout) | 30 seconds |
+//! | [`with_http_version`](Server::with_http_version) | [`HttpVersion::Http1`] |
+//! | [`with_cors`](Server::with_cors) | none |
+//!
+//! Each worker is a thread with its own single-threaded runtime and its own
+//! listener sharing the address through SO_REUSEPORT, so a connection is
+//! served on the core that accepted it. They share one connection
+//! semaphore, which is why [`max_connections`](Server::max_connections) is
+//! a figure for the whole process. See [`limits`] for how the default is
+//! derived and what happens past it, and `docs/server.md` for shutdown,
+//! the timeouts and the HTTP/1.1 framing rules.
+
 use std::net::SocketAddr;
 use crate::addr::ListenAddr;
 use crate::error::{Error, Result};
@@ -502,100 +555,4 @@ fn configured_addr() -> Result<SocketAddr> {
 }
 
 #[cfg(test)]
-mod reuseport_tests {
-    use super::*;
-
-    #[derive(Clone)]
-    struct Hello;
-
-    impl Service<ToxiRequest> for Hello {
-        type Response = ToxiResponse;
-        type Error = Error;
-        type Future = std::pin::Pin<
-            Box<dyn std::future::Future<Output = std::result::Result<ToxiResponse, Error>> + Send>,
-        >;
-
-        fn poll_ready(
-            &mut self,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::result::Result<(), Error>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-
-        fn call(&mut self, _req: ToxiRequest) -> Self::Future {
-            Box::pin(async move { Ok(ToxiResponse::text("hi")) })
-        }
-    }
-
-    fn a_free_port() -> SocketAddr {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap()
-    }
-
-    /// A single-vCPU host gets `workers(1)` without asking for it, and that
-    /// is the configuration a rolling restart has to survive. If the live
-    /// listener does not carry SO_REUSEPORT, the replacement cannot bind.
-    #[tokio::test]
-    async fn one_worker_still_shares_the_port() {
-        if !accept::reuseport_supported() {
-            return;
-        }
-        let addr = a_free_port();
-        let server = tokio::spawn(async move {
-            let _ = Server::new(Hello).workers(1).listen(addr).await;
-        });
-
-        // Wait for it to be answering before testing the bind.
-        let mut up = false;
-        for _ in 0..100 {
-            if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                up = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(up, "the server never came up on {addr}");
-
-        let replacement = accept::bind(addr, true);
-        server.abort();
-        assert!(
-            replacement.is_ok(),
-            "a replacement process cannot bind {addr} while workers(1) holds it: {:?}",
-            replacement.err()
-        );
-    }
-
-    /// The opt-out has to actually opt out, or the loud-failure case is
-    /// gone for the people who want it.
-    #[tokio::test]
-    async fn reuse_port_off_keeps_the_bind_exclusive() {
-        let addr = a_free_port();
-        let server = tokio::spawn(async move {
-            let _ = Server::new(Hello)
-                .workers(1)
-                .reuse_port(false)
-                .listen(addr)
-                .await;
-        });
-
-        let mut up = false;
-        for _ in 0..100 {
-            if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                up = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(up, "the server never came up on {addr}");
-
-        let second = accept::bind(addr, true);
-        server.abort();
-        assert!(second.is_err(), "reuse_port(false) still shared {addr}");
-    }
-
-    #[test]
-    fn sharing_the_port_is_the_default() {
-        assert!(Server::new(Hello).reuse_port);
-        assert_eq!(Server::new(Hello).shutdown_grace, DEFAULT_SHUTDOWN_GRACE);
-    }
-}
+mod reuseport_tests;
