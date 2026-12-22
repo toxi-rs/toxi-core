@@ -1,29 +1,35 @@
-//! Unary gRPC client.
+//! The gRPC client.
 //!
 //! The server half of this module makes a service answer gRPC. This half
 //! makes it call one, which is the shape a microservice is actually in: a
 //! server to its callers and a client to everything behind it.
 //!
-//! Plaintext HTTP/2 only, which is what service-to-service inside a cluster
-//! looks like. One connection is kept and multiplexed, because h2 is built
-//! for that and a new handshake per call is the usual way a service ends up
-//! slower than the HTTP/1.1 it replaced.
+//! Cleartext h2 inside a cluster, TLS across a boundary. One connection is
+//! kept and multiplexed either way, because h2 is built for that and a new
+//! handshake per call is the usual way a service ends up slower than the
+//! HTTP/1.1 it replaced.
+
+mod stream;
+mod tls;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use http::{HeaderMap, HeaderName, Request};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::net::TcpStream;
+use http_body_util::BodyExt;
 use tokio::sync::Mutex;
 
 use crate::deadline::{encode_timeout, parse_timeout};
+use crate::tls::ClientTls;
+use crate::types::Body;
 use super::{code, decode_frame, encode_frame};
 use crate::error::{Error, Result};
 
-type Sender = hyper::client::conn::http2::SendRequest<Full<Bytes>>;
+pub use stream::GrpcSink;
+
+pub(crate) use tls::Transport;
+
+pub(crate) type Sender = hyper::client::conn::http2::SendRequest<Body>;
 
 /// A gRPC call that reached the server and came back not-OK.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,40 +67,112 @@ impl From<GrpcStatus> for Error {
 #[derive(Clone)]
 pub struct GrpcClient {
     authority: Arc<str>,
+    tls: Option<ClientTls>,
+    server_name: Option<String>,
+    transport: Transport,
     timeout: Duration,
+    stream_timeout: Option<Duration>,
     conn: Arc<Mutex<Option<Sender>>>,
 }
 
 impl GrpcClient {
-    /// `authority` is `host:port`. An `http://` prefix is accepted and
-    /// dropped; `https://` is not, because nothing here speaks TLS.
+    /// `authority` is `host:port`, with an optional scheme.
+    ///
+    /// `https://` turns TLS on against the public roots and defaults the
+    /// port to 443. `http://` or no scheme is cleartext h2, which is what
+    /// service to service inside a cluster usually is. For a private CA or
+    /// a client certificate, build the client and then call
+    /// [`GrpcClient::with_tls`].
     pub fn new(authority: impl AsRef<str>) -> Result<Self> {
         let raw = authority.as_ref().trim();
-        let stripped = raw.strip_prefix("http://").unwrap_or(raw);
-        if stripped.starts_with("https://") {
-            return Err(Error::InternalServerError(
-                "grpc client: https is not supported, give a host:port".into(),
-            ));
-        }
-        let authority = stripped.trim_end_matches('/');
+        let (rest, secure) = match raw.strip_prefix("https://") {
+            Some(rest) => (rest, true),
+            None => (raw.strip_prefix("http://").unwrap_or(raw), false),
+        };
+        let authority = rest.trim_end_matches('/');
         if authority.is_empty() {
             return Err(Error::InternalServerError(
                 "grpc client: empty authority".into(),
             ));
         }
+        let authority = tls::with_default_port(authority, secure);
+
+        let tls = secure.then(ClientTls::new);
+        let transport = match &tls {
+            Some(tls) => Transport::tls(tls, None)?,
+            None => Transport::Plain,
+        };
+
         Ok(Self {
-            authority: Arc::from(authority),
+            authority: Arc::from(authority.as_str()),
+            tls,
+            server_name: None,
+            transport,
             // A call with no deadline is a call that can hang a request
             // thread until the socket notices, which can be minutes.
             timeout: Duration::from_secs(10),
+            stream_timeout: None,
             conn: Arc::new(Mutex::new(None)),
         })
     }
 
-    /// How long one call may take, handshake included. Ten seconds unless
-    /// told otherwise.
+    /// Speak TLS, trusting and presenting what this says.
+    ///
+    /// For a mesh with its own CA, or for mTLS. `h2` is the only protocol
+    /// advertised, because a gRPC call over `http/1.1` has nowhere to put
+    /// its trailers.
+    ///
+    /// ```rust,ignore
+    /// let client = GrpcClient::new("catalog.internal:8443")?
+    ///     .with_tls(ClientTls::new().private_roots_only().root_ca_pem("mesh-ca.pem")?)?;
+    /// ```
+    pub fn with_tls(mut self, tls: ClientTls) -> Result<Self> {
+        self.tls = Some(tls);
+        self.rebuild()?;
+        Ok(self)
+    }
+
+    /// The name to put in SNI and to check the certificate against, when
+    /// that is not the host being dialled.
+    ///
+    /// Connecting to a pod by address while the certificate names the
+    /// service.
+    pub fn server_name(mut self, name: impl Into<String>) -> Result<Self> {
+        self.server_name = Some(name.into());
+        self.rebuild()?;
+        Ok(self)
+    }
+
+    fn rebuild(&mut self) -> Result<()> {
+        self.transport = match &self.tls {
+            Some(tls) => Transport::tls(tls, self.server_name.as_deref())?,
+            None => Transport::Plain,
+        };
+        // whatever is open was handshaked under the old settings
+        self.conn = Arc::new(Mutex::new(None));
+        Ok(())
+    }
+
+    /// Whether this client speaks TLS.
+    pub fn is_tls(&self) -> bool {
+        self.transport.is_tls()
+    }
+
+    /// How long one unary call may take, handshake included. Ten seconds
+    /// unless told otherwise.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// A bound on a whole streaming call.
+    ///
+    /// Unset, which is not the same as the unary default: a stream is
+    /// often open for as long as the thing it is watching lasts, and the
+    /// ten seconds that stops a unary call hanging would cut it off. The
+    /// unary timeout still bounds getting the stream started.
+    pub fn stream_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_timeout = Some(timeout);
         self
     }
 
@@ -102,7 +180,7 @@ impl GrpcClient {
         &self.authority
     }
 
-    async fn sender(&self) -> Result<Sender> {
+    pub(crate) async fn sender(&self) -> Result<Sender> {
         let mut guard = self.conn.lock().await;
         if let Some(sender) = guard.as_ref() {
             if !sender.is_closed() {
@@ -110,27 +188,7 @@ impl GrpcClient {
             }
         }
 
-        let stream = TcpStream::connect(&*self.authority).await.map_err(|e| {
-            Error::ServiceUnavailable(format!("grpc client: connect {}: {e}", self.authority))
-        })?;
-        let _ = stream.set_nodelay(true);
-
-        let (sender, conn) = hyper::client::conn::http2::handshake(
-            TokioExecutor::new(),
-            TokioIo::new(stream),
-        )
-        .await
-        .map_err(|e| {
-            Error::ServiceUnavailable(format!("grpc client: handshake {}: {e}", self.authority))
-        })?;
-
-        let authority = self.authority.clone();
-        tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                log::debug!("grpc connection to {authority} ended: {e}");
-            }
-        });
-
+        let sender = self.transport.connect(&self.authority).await?;
         *guard = Some(sender.clone());
         Ok(sender)
     }
@@ -197,6 +255,54 @@ impl GrpcClient {
             .map_or(self.timeout, |inherited| inherited.min(self.timeout))
     }
 
+    /// The request every call shape shares.
+    pub(crate) fn build_request(
+        &self,
+        path: &str,
+        body: Body,
+        metadata: &HeaderMap,
+        deadline: Option<Duration>,
+    ) -> Result<Request<Body>> {
+        if !path.starts_with('/') {
+            return Err(Error::BadRequest(format!(
+                "grpc client: path {path:?} must start with /"
+            )));
+        }
+
+        let uri = format!("{}://{}{}", self.transport.scheme(), self.authority, path);
+        let mut builder = Request::builder()
+            .method(http::Method::POST)
+            .uri(&uri)
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .header("te", "trailers")
+            .header("grpc-accept-encoding", "identity");
+
+        // The callee gets the deadline, not just this process. Without it a
+        // timeout here leaves the work behind it running.
+        if let Some(deadline) = deadline {
+            builder = builder.header("grpc-timeout", encode_timeout(deadline));
+        }
+
+        if let Some(headers) = builder.headers_mut() {
+            for (name, value) in metadata {
+                // The caller does not get to rewrite the framing headers.
+                if is_reserved(name) && !(name == "grpc-timeout" && deadline.is_none()) {
+                    continue;
+                }
+                headers.append(name.clone(), value.clone());
+            }
+            // A call made with nothing in front of it still gets a trace
+            // id, so the two sides of the hop line up in a log. One that
+            // inherited a context through `GrpcContext::outgoing` already
+            // has the right one and is left alone.
+            crate::trace::ensure_traceparent(headers);
+        }
+
+        builder
+            .body(body)
+            .map_err(|e| Error::BadRequest(format!("grpc client: bad request: {e}")))
+    }
+
     async fn call_inner<Req, Res>(
         &self,
         path: &str,
@@ -208,38 +314,12 @@ impl GrpcClient {
         Req: prost::Message,
         Res: prost::Message + Default,
     {
-        if !path.starts_with('/') {
-            return Err(Error::BadRequest(format!(
-                "grpc client: path {path:?} must start with /"
-            )));
-        }
-
-        let body = encode_frame(msg);
-        let uri = format!("http://{}{}", self.authority, path);
-
-        let mut builder = Request::builder()
-            .method(http::Method::POST)
-            .uri(&uri)
-            .header(http::header::CONTENT_TYPE, "application/grpc")
-            .header("te", "trailers")
-            .header("grpc-accept-encoding", "identity")
-            // The callee gets the deadline, not just this process. Without
-            // it a timeout here leaves the work behind it running.
-            .header("grpc-timeout", encode_timeout(deadline));
-
-        if let Some(headers) = builder.headers_mut() {
-            for (name, value) in metadata {
-                // The caller does not get to rewrite the framing headers.
-                if is_reserved(name) {
-                    continue;
-                }
-                headers.append(name.clone(), value.clone());
-            }
-        }
-
-        let request = builder
-            .body(Full::new(body))
-            .map_err(|e| Error::BadRequest(format!("grpc client: bad request: {e}")))?;
+        let request = self.build_request(
+            path,
+            Body::Full(Some(encode_frame(msg))),
+            metadata,
+            Some(deadline),
+        )?;
 
         let mut sender = self.sender().await?;
         sender.ready().await.map_err(|e| {
@@ -302,7 +382,7 @@ fn is_reserved(name: &HeaderName) -> bool {
     )
 }
 
-fn read_status(headers: &HeaderMap) -> Option<GrpcStatus> {
+pub(crate) fn read_status(headers: &HeaderMap) -> Option<GrpcStatus> {
     let code = headers
         .get("grpc-status")
         .and_then(|v| v.to_str().ok())
@@ -340,10 +420,28 @@ mod tests {
     use http::HeaderValue;
 
     #[test]
-    fn authority_accepts_an_http_prefix_and_refuses_https() {
-        assert_eq!(GrpcClient::new("http://a:1").unwrap().authority(), "a:1");
+    fn the_scheme_picks_the_transport_and_fills_in_the_port() {
+        let plain = GrpcClient::new("http://a:1").unwrap();
+        assert_eq!(plain.authority(), "a:1");
+        assert!(!plain.is_tls());
+
         assert_eq!(GrpcClient::new(" b:2 ").unwrap().authority(), "b:2");
-        assert!(GrpcClient::new("https://c:3").is_err());
+
+        let secure = GrpcClient::new("https://c:3").unwrap();
+        assert_eq!(secure.authority(), "c:3");
+        assert!(secure.is_tls());
+
+        assert_eq!(GrpcClient::new("https://d").unwrap().authority(), "d:443");
+        assert_eq!(GrpcClient::new("http://e").unwrap().authority(), "e:80");
+
+        // tls on a bare host:port, which is the mesh shape
+        let mesh = GrpcClient::new("f:4")
+            .unwrap()
+            .with_tls(crate::tls::ClientTls::new())
+            .unwrap();
+        assert!(mesh.is_tls());
+        assert_eq!(mesh.authority(), "f:4");
+
         assert!(GrpcClient::new("").is_err());
     }
 

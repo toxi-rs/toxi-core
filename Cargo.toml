@@ -112,7 +112,7 @@ http3 = ["h3", "quinn", "h3-quinn"]
 # unary gRPC framing + status trailers over the HTTP/2 server
 # The client half of hyper comes with it: a service that serves gRPC is
 # usually calling one too.
-grpc = ["dep:prost", "hyper/client"]
+grpc = ["dep:prost", "hyper/client", "dep:webpki-roots"]
 
 # multipart/form-data uploads, streamed field by field
 multipart = ["dep:multer", "tokio/fs"]

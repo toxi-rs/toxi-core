@@ -1,4 +1,4 @@
-//! Unary gRPC over Toxi's HTTP/2.
+//! gRPC over Toxi's HTTP/2.
 //!
 //! gRPC is HTTP/2 POST with a length-prefixed protobuf body and the call
 //! status carried in trailers. Toxi already serves h2c and h2-over-TLS, so
@@ -9,6 +9,11 @@
 //!     Ok(SumReply { result: r.a + r.b })
 //! }));
 //! ```
+//!
+//! [`unary`] is one message each way. [`server_stream`], [`client_stream`]
+//! and [`bidi_stream`] are the other three shapes, [`GrpcClient`] is the
+//! calling half of all of them, and [`ServerReflection`] is what lets a
+//! client find the method set without being handed the `.proto`.
 
 use bytes::{Bytes, BytesMut, BufMut};
 use http::{HeaderMap, HeaderValue};
@@ -19,10 +24,16 @@ use crate::types::{Body, ToxiRequest, ToxiResponse};
 
 mod client;
 mod context;
+mod frames;
 pub mod health;
+pub mod reflection;
+mod stream;
 
-pub use client::{GrpcClient, GrpcStatus};
+pub use client::{GrpcClient, GrpcSink, GrpcStatus};
 pub use context::{GrpcContext, PROPAGATED};
+pub use frames::GrpcStream;
+pub use reflection::ServerReflection;
+pub use stream::{bidi_stream, client_stream, server_stream};
 pub use crate::deadline::{encode_timeout, parse_timeout};
 
 /// gRPC status codes, the ones a server actually returns.
@@ -40,7 +51,7 @@ pub mod code {
     pub const UNAUTHENTICATED: u16 = 16;
 }
 
-const CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/grpc");
+pub(crate) const CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/grpc");
 
 /// Max length a single length-prefixed message may declare. gRPC's own
 /// default receive limit.
@@ -116,6 +127,28 @@ pub fn status(code: u16, message: &str) -> ToxiResponse {
 }
 
 fn frame_response(payload: Bytes, code: u16, message: Option<&str>) -> ToxiResponse {
+    let frames = futures_util::stream::iter(vec![
+        Ok::<_, hyper::Error>(http_body::Frame::data(payload)),
+        Ok(http_body::Frame::trailers(trailers(code, message))),
+    ]);
+    response_with_body(Body::new(StreamBody::new(frames)))
+}
+
+/// The response head every gRPC reply shares, around whatever body.
+pub(crate) fn response_with_body(body: Body) -> ToxiResponse {
+    let res = http::Response::builder()
+        .status(http::StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, CONTENT_TYPE)
+        .header("grpc-encoding", "identity")
+        .header("grpc-accept-encoding", "identity")
+        .body(body)
+        .expect("grpc: static response parts are valid");
+
+    ToxiResponse::new(res)
+}
+
+/// The trailers that carry a call's outcome.
+pub(crate) fn trailers(code: u16, message: Option<&str>) -> HeaderMap {
     let mut trailers = HeaderMap::new();
     trailers.insert(
         "grpc-status",
@@ -126,21 +159,7 @@ fn frame_response(payload: Bytes, code: u16, message: Option<&str>) -> ToxiRespo
             trailers.insert("grpc-message", v);
         }
     }
-
-    let frames = futures_util::stream::iter(vec![
-        Ok::<_, hyper::Error>(http_body::Frame::data(payload)),
-        Ok(http_body::Frame::trailers(trailers)),
-    ]);
-
-    let res = http::Response::builder()
-        .status(http::StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, CONTENT_TYPE)
-        .header("grpc-encoding", "identity")
-        .header("grpc-accept-encoding", "identity")
-        .body(Body::new(StreamBody::new(frames)))
-        .expect("grpc: static response parts are valid");
-
-    ToxiResponse::new(res)
+    trailers
 }
 
 // grpc-message is percent-encoded ASCII on the wire. Anything outside the
@@ -242,20 +261,26 @@ where
 /// one the caller caused: an internal failure's text is for the log, and a
 /// caller who gets it back learns about the inside of the process.
 fn status_for(e: &Error) -> ToxiResponse {
+    let (code, message) = error_status(e);
+    status(code, &message)
+}
+
+/// The status a handler error becomes.
+pub(crate) fn error_status(e: &Error) -> (u16, String) {
     match e {
-        Error::NotFound(m) => status(code::NOT_FOUND, m),
-        Error::BadRequest(m) => status(code::INVALID_ARGUMENT, m),
-        Error::ServiceUnavailable(m) => status(code::UNAVAILABLE, m),
-        Error::Unauthorized(_) => status(code::UNAUTHENTICATED, "unauthenticated"),
-        Error::Forbidden(_) => status(code::PERMISSION_DENIED, "permission denied"),
+        Error::NotFound(m) => (code::NOT_FOUND, m.clone()),
+        Error::BadRequest(m) => (code::INVALID_ARGUMENT, m.clone()),
+        Error::ServiceUnavailable(m) => (code::UNAVAILABLE, m.clone()),
+        Error::Unauthorized(_) => (code::UNAUTHENTICATED, "unauthenticated".into()),
+        Error::Forbidden(_) => (code::PERMISSION_DENIED, "permission denied".into()),
         other => {
             log::error!("grpc handler failed: {other}");
-            status(code::INTERNAL, "internal error")
+            (code::INTERNAL, "internal error".into())
         }
     }
 }
 
-fn is_grpc(req: &ToxiRequest) -> bool {
+pub(crate) fn is_grpc(req: &ToxiRequest) -> bool {
     req.headers()
         .get(http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -263,7 +288,7 @@ fn is_grpc(req: &ToxiRequest) -> bool {
         .unwrap_or(false)
 }
 
-fn unsupported_media_type() -> ToxiResponse {
+pub(crate) fn unsupported_media_type() -> ToxiResponse {
     let res = http::Response::builder()
         .status(http::StatusCode::UNSUPPORTED_MEDIA_TYPE)
         .body(Body::empty())

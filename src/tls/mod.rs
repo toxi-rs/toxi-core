@@ -5,6 +5,12 @@
 
 mod server;
 
+/// What an outbound TLS connection trusts, and what it presents.
+#[cfg(any(feature = "client", feature = "grpc"))]
+mod client;
+
+#[cfg(any(feature = "client", feature = "grpc"))]
+pub use client::ClientTls;
 pub use server::SecureServer;
 
 use tokio_rustls::rustls::ServerConfig;

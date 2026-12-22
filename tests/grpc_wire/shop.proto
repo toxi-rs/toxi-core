@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package shop;
+
+message Ask {
+  string sku = 1;
+  int32 count = 2;
+}
+
+message Item {
+  string sku = 1;
+  int32 n = 2;
+  string traceparent = 3;
+}
+
+service Catalog {
+  // unary
+  rpc GetItem(Ask) returns (Item);
+  // server streaming
+  rpc Watch(Ask) returns (stream Item);
+  // client streaming
+  rpc Bulk(stream Ask) returns (Item);
+  // bidirectional
+  rpc Chat(stream Ask) returns (stream Item);
+}

@@ -11,11 +11,13 @@ use std::time::{Duration, Instant};
 use http::{HeaderMap, HeaderValue};
 
 use crate::deadline::{encode_timeout, parse_timeout, DEADLINE_HEADER};
+use crate::trace::TraceContext;
 
 /// Metadata that follows a request across hops.
 ///
 /// Deliberately short. Anything else a service wants to forward, it forwards
-/// on purpose.
+/// on purpose. `traceparent` is in the list but is rewritten rather than
+/// copied: see [`GrpcContext::outgoing`].
 pub const PROPAGATED: &[&str] = &[
     "x-request-id",
     "x-correlation-id",
@@ -29,6 +31,7 @@ pub const PROPAGATED: &[&str] = &[
 pub struct GrpcContext {
     metadata: HeaderMap,
     deadline: Option<Instant>,
+    trace: TraceContext,
 }
 
 impl GrpcContext {
@@ -45,6 +48,7 @@ impl GrpcContext {
             .and_then(parse_timeout)
             .map(|d| Instant::now() + d);
         Self {
+            trace: TraceContext::from_headers(headers),
             metadata: headers.clone(),
             deadline,
         }
@@ -62,6 +66,7 @@ impl GrpcContext {
         Self {
             metadata: HeaderMap::new(),
             deadline: Some(Instant::now() + timeout),
+            trace: TraceContext::new(),
         }
     }
 
@@ -71,6 +76,7 @@ impl GrpcContext {
         Self {
             metadata: HeaderMap::new(),
             deadline: None,
+            trace: TraceContext::new(),
         }
     }
 
@@ -82,6 +88,12 @@ impl GrpcContext {
     /// One piece of metadata, as a string.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.metadata.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    /// The trace this call is part of, continued from the caller or
+    /// started here.
+    pub fn trace(&self) -> &TraceContext {
+        &self.trace
     }
 
     /// When the caller stops waiting.
@@ -106,6 +118,10 @@ impl GrpcContext {
     /// deadline, so the service behind this one stops when this one would
     /// have. Hand it straight to `GrpcClient::unary_with` or to the HTTP
     /// client's `headers`.
+    ///
+    /// `traceparent` names this hop's span rather than the caller's, and
+    /// is minted when the inbound call carried none, so the next service
+    /// logs the same trace id either way.
     pub fn outgoing(&self) -> HeaderMap {
         let mut out = HeaderMap::new();
         for name in PROPAGATED {
@@ -118,6 +134,9 @@ impl GrpcContext {
                 out.insert(DEADLINE_HEADER, v);
             }
         }
+        // after the loop: the next hop's parent is this span, not whatever
+        // the inbound header named
+        self.trace.apply(&mut out);
         out
     }
 }
@@ -171,6 +190,37 @@ mod tests {
         assert!(ctx.deadline().is_none());
         assert!(!ctx.expired());
         assert!(ctx.outgoing().get(DEADLINE_HEADER).is_none());
+    }
+
+    #[test]
+    fn a_call_with_no_traceparent_still_hands_one_on() {
+        let ctx = GrpcContext::from_headers(&HeaderMap::new());
+        let out = ctx.outgoing();
+        let header = out.get("traceparent").unwrap().to_str().unwrap();
+        assert_eq!(header.len(), 55, "{header}");
+        assert!(header.contains(&ctx.trace().trace_id()));
+        assert!(!ctx.trace().continued());
+    }
+
+    #[test]
+    fn an_inbound_trace_is_continued_under_a_new_span() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "traceparent",
+            HeaderValue::from_static(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            ),
+        );
+        headers.insert("tracestate", HeaderValue::from_static("acme=1"));
+
+        let ctx = GrpcContext::from_headers(&headers);
+        assert_eq!(ctx.trace().trace_id(), "4bf92f3577b34da6a3ce929d0e0e4736");
+
+        let out = ctx.outgoing();
+        let header = out.get("traceparent").unwrap().to_str().unwrap();
+        assert!(header.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+        assert!(!header.contains("00f067aa0ba902b7"));
+        assert_eq!(out.get("tracestate").unwrap(), "acme=1");
     }
 
     #[test]
