@@ -402,3 +402,71 @@ async fn turning_propagation_off_sends_nothing() {
     let _ = client.get(&format!("http://{addr}/x")).send().await.unwrap();
     assert!(!seen.lock().unwrap().to_lowercase().contains("grpc-timeout"));
 }
+
+/// Capture the request line and headers of one call, then answer 200.
+async fn capture() -> (SocketAddr, tokio::sync::oneshot::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let read = sock.read(&mut buf).await.unwrap_or(0);
+        let _ = tx.send(String::from_utf8_lossy(&buf[..read]).into_owned());
+        let _ = sock.write_all(&ok_body("{}")).await;
+        let _ = sock.flush().await;
+    });
+    (addr, rx)
+}
+
+#[tokio::test]
+async fn a_call_with_nothing_in_front_of_it_still_carries_a_trace() {
+    let (addr, request) = capture().await;
+    let client = Client::new().unwrap();
+    let _ = client.get(&format!("http://{addr}/x")).send().await.unwrap();
+
+    let request = request.await.unwrap().to_ascii_lowercase();
+    let sent = request
+        .lines()
+        .find_map(|l| l.strip_prefix("traceparent: "))
+        .unwrap_or_else(|| panic!("no traceparent in\n{request}"))
+        .trim()
+        .to_string();
+    assert_eq!(sent.len(), 55, "{sent}");
+
+    // and a handler's context is what reaches the next hop unchanged
+    let ctx = crate::trace::TraceContext::from_headers(&{
+        let mut h = HeaderMap::new();
+        h.insert(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                .parse()
+                .unwrap(),
+        );
+        h
+    });
+    let (addr, request) = capture().await;
+    let _ = client
+        .get(&format!("http://{addr}/x"))
+        .header("traceparent", ctx.traceparent().as_str())
+        .send()
+        .await
+        .unwrap();
+    let request = request.await.unwrap().to_ascii_lowercase();
+    assert!(
+        request.contains(&format!("traceparent: {}", ctx.traceparent())),
+        "{request}"
+    );
+    assert!(!request.contains("00f067aa0ba902b7"), "{request}");
+}
+
+#[tokio::test]
+async fn a_client_told_not_to_trace_sends_nothing() {
+    let (addr, request) = capture().await;
+    let client = Client::builder().no_trace_propagation().build().unwrap();
+    let _ = client.get(&format!("http://{addr}/x")).send().await.unwrap();
+    let request = request.await.unwrap().to_ascii_lowercase();
+    assert!(!request.contains("traceparent"), "{request}");
+}
