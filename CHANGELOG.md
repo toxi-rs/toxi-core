@@ -15,6 +15,8 @@ which remains the full documentation hub.
 
 ### Changed
 
+- Connection state, the read buffer and the response write path were each sized for the largest thing they had ever held rather than the thing in hand. Every connection task carried hyper's per-connection state whether or not hyper served it, the read buffer opened at 8 KB before a byte arrived and then doubled its way up to a content-length it had already been told, a single-frame request body was copied out of the read buffer, and a response body was copied into the write buffer before the write. Measured against the same build with the same allocator: 20,000 idle connections cost 6,306 bytes each and now cost 1,799, so holding them is 36 MB where it was 126 MB; 1 MiB uploads peak at 128 MB against 364 MB and run at 20,485 requests a second against 16,168, because the copy is gone rather than in spite of it; a 16 KB JSON profile peaks at 155 MB against 249 MB and an async handler at 103 MB against 178 MB, both at unchanged throughput. Small-response throughput is unchanged at about 920,000 requests a second.
+
 - `extract::Body<T>`, the request-body extractor, is now `extract::RawBody<T>`, and `Body` at the crate root means the response body type that every signature in this crate already uses. The two were different types sharing one name, and the collision was what a caller hit first: naming the body type in a handler gave "missing generics for struct `Body`", pointing at the extractor.
 
 
