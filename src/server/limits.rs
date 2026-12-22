@@ -78,12 +78,22 @@ pub fn current() -> Descriptors {
 /// workers each capped at the whole budget would still exhaust it.
 pub fn default_max_connections(soft: u64, workers: usize) -> usize {
     let workers = workers.max(1) as u64;
-    let budget = soft.saturating_sub(RESERVED);
-    let usable = budget / HEADROOM_DENOMINATOR * HEADROOM_NUMERATOR;
-    let total = usable.clamp(FLOOR, CEILING);
+    let total = default_total_connections(soft) as u64;
     let per_worker = (total / workers).max(1);
     // usize on a 32-bit target is narrower than the rlimit type.
     per_worker.min(usize::MAX as u64) as usize
+}
+
+/// How many concurrent connections the process may hold, across every
+/// worker, given the descriptor budget.
+///
+/// This is the figure to hand a cap that the workers share. Handing them
+/// the per-worker one instead caps the whole process at one worker's share.
+pub fn default_total_connections(soft: u64) -> usize {
+    let budget = soft.saturating_sub(RESERVED);
+    let usable = budget / HEADROOM_DENOMINATOR * HEADROOM_NUMERATOR;
+    let total = usable.clamp(FLOOR, CEILING);
+    total.min(usize::MAX as u64) as usize
 }
 
 #[cfg(unix)]
@@ -234,5 +244,46 @@ mod tests {
         let d = current();
         assert!(d.soft > 0);
         assert!(d.hard >= d.soft);
+    }
+}
+
+#[cfg(test)]
+mod shared_cap {
+    use super::*;
+
+    /// The workers share one semaphore, so the server has to size it to the
+    /// whole process. Sized to a worker's share instead, eight workers all
+    /// draw on 1/8 of the budget and the process stops at that.
+    #[test]
+    fn the_total_does_not_shrink_as_workers_are_added() {
+        let soft = 1_048_576;
+        let one = default_total_connections(soft);
+        for workers in [1usize, 2, 4, 8, 16, 64] {
+            assert_eq!(
+                default_total_connections(soft),
+                one,
+                "the process total moved at {workers} workers"
+            );
+            assert!(
+                default_max_connections(soft, workers) <= one,
+                "a worker's share cannot exceed the total"
+            );
+        }
+        assert_eq!(one as u64, CEILING);
+    }
+
+    #[test]
+    fn a_worker_share_times_the_workers_is_the_total() {
+        let soft = 1_048_576;
+        let total = default_total_connections(soft);
+        for workers in [1usize, 2, 4, 8, 16] {
+            assert_eq!(default_max_connections(soft, workers) * workers, total);
+        }
+    }
+
+    #[test]
+    fn a_small_budget_still_leaves_every_worker_something() {
+        assert!(default_max_connections(300, 64) >= 1);
+        assert!(default_total_connections(300) >= 1);
     }
 }

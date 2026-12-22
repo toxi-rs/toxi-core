@@ -199,13 +199,13 @@ where
         self
     }
 
-    /// Cap concurrent connections per worker.
+    /// Cap concurrent connections, across every worker.
     ///
     /// Unset, the cap is derived from the process descriptor limit, which
     /// the server raises toward its hard limit at startup. See
-    /// [`limits::default_max_connections`].
-    pub fn max_connections(mut self, per_worker: usize) -> Self {
-        self.max_connections = Some(per_worker.max(1));
+    /// [`limits::default_total_connections`].
+    pub fn max_connections(mut self, total: usize) -> Self {
+        self.max_connections = Some(total.max(1));
         self
     }
 
@@ -335,11 +335,14 @@ where
         } else {
             limits::current()
         };
+        // The workers share one semaphore, so this is the whole process's
+        // ceiling. The per-worker figure here would cap the process at one
+        // worker's share of it.
         let cap = self
             .max_connections
-            .unwrap_or_else(|| limits::default_max_connections(descriptors.soft, count));
+            .unwrap_or_else(|| limits::default_total_connections(descriptors.soft));
         log::info!(
-            "descriptor limit {} (hard {}), capping connections at {cap} per worker across {count}",
+            "descriptor limit {} (hard {}), capping connections at {cap} across {count} workers",
             descriptors.soft,
             descriptors.hard
         );

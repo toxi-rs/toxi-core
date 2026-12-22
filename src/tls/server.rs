@@ -141,9 +141,9 @@ where
         self
     }
 
-    /// Cap concurrent connections per worker. Unset means no cap.
-    pub fn max_connections(mut self, per_worker: usize) -> Self {
-        self.max_connections = Some(per_worker.max(1));
+    /// Cap concurrent connections, across every worker.
+    pub fn max_connections(mut self, total: usize) -> Self {
+        self.max_connections = Some(total.max(1));
         self
     }
 
@@ -209,10 +209,10 @@ where
             crate::server::limits::current()
         };
         let cap = self.max_connections.unwrap_or_else(|| {
-            crate::server::limits::default_max_connections(descriptors.soft, count)
+            crate::server::limits::default_total_connections(descriptors.soft)
         });
         log::info!(
-            "descriptor limit {} (hard {}), capping connections at {cap} per worker across {count}",
+            "descriptor limit {} (hard {}), capping connections at {cap} across {count} workers",
             descriptors.soft,
             descriptors.hard
         );
