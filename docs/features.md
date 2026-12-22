@@ -1,9 +1,9 @@
 # Feature flags
 
-`default = ["h1"]`. Everything else is off, so a build that asks for nothing
-is a router, the extractors, Toxi's own HTTP/1.1 codec, hyper behind it for
-HTTP/2 and upgrades, TLS, and the always-compiled `trace` and `deadline`
-modules.
+`default = ["h1", "tls-ring"]`. Everything else is off, so a build that asks
+for nothing is a router, the extractors, Toxi's own HTTP/1.1 codec, hyper
+behind it for HTTP/2 and upgrades, TLS over ring, and the always-compiled
+`trace` and `deadline` modules.
 
 | Feature | On by default | Pulls in | Crates added |
 | --- | --- | --- | --- |
@@ -14,8 +14,8 @@ modules.
 | `client` | no | `hyper/client`, `hyper-util/client`, `hyper-util/client-legacy`, `webpki-roots` | +4 |
 | `lambda` | no | `httparse` | +0 |
 | `http3` | no | `h3`, `quinn`, `h3-quinn` | +26 |
-| `tls-ring` | no | `rustls/ring`, `tokio-rustls/ring` | +0 |
-| `tls-aws-lc` | no | `rustls/aws-lc-rs`, `tokio-rustls/aws-lc-rs` | +2 |
+| `tls-ring` | yes | `rustls/ring`, `tokio-rustls/ring`, `quinn?/rustls-ring` | base |
+| `tls-aws-lc` | no | `rustls/aws-lc-rs`, `tokio-rustls/aws-lc-rs`, `quinn?/rustls-aws-lc-rs` | +2, ring out |
 
 The crate counts are unique normal dependencies over the 87 a default build
 resolves, from `cargo tree --edges normal`. All five shipping features
@@ -100,28 +100,36 @@ instead of `Server::listen_h3` for the TCP side.
 
 ## tls-ring and tls-aws-lc
 
-These pick the rustls crypto provider, and they are the pair to read
-carefully.
+These pick the rustls crypto provider. One of the two has to be on:
+`rustls` is a non-optional dependency and a rustls with no provider is a
+rustls that cannot do a handshake, so a build with neither stops at a
+`compile_error!` naming both.
 
-`rustls` is a non-optional dependency declared with `default-features =
-false, features = ["ring", "std", "tls12", "logging"]`, so **ring is
-compiled into every build**, including one with `--no-default-features`.
-TLS works with no TLS feature named at all. `tls-ring` enables
-`rustls/ring` and `tokio-rustls/ring`, which that base declaration already
-enables, so on its own it changes nothing.
+`tls-ring` is in `default`. Neither provider is named in the `rustls`,
+`tokio-rustls` or `quinn` declarations, so the one in the feature list is
+the one that gets compiled:
 
-`tls-aws-lc` enables `rustls/aws-lc-rs` and `tokio-rustls/aws-lc-rs`
-**alongside** ring, not instead of it. Cargo features are additive and ring
-is not optional here, so there is no combination that leaves aws-lc-rs as
-the only provider. That is the sense in which the two are mutually
-exclusive: you may have ring, or ring and aws-lc-rs with aws-lc-rs chosen,
-but never aws-lc-rs alone.
+```text
+cargo tree --edges normal                                              ring
+cargo tree --edges normal --no-default-features --features tls-ring    ring
+cargo tree --edges normal --no-default-features --features tls-aws-lc  aws-lc-rs, aws-lc-sys
+cargo tree --edges normal --features http3                             ring
+cargo tree --edges normal --no-default-features --features http3,tls-aws-lc  aws-lc-rs, aws-lc-sys
+```
 
-What that costs: with both providers compiled in, rustls cannot work out a
+aws-lc-rs therefore means default features off:
+
+```text
+cargo build --no-default-features --features h1,tls-aws-lc
+```
+
+Cargo features are additive, so naming `tls-aws-lc` with defaults left on
+turns both on rather than swapping one for the other. That build works,
+aws-lc-rs is the one chosen, and ring is compiled beside it for nothing.
+Two providers in a build is also the case where rustls cannot work out a
 process-level provider from crate features and panics with "Could not
 automatically determine the process-level CryptoProvider from Rustls crate
-features" the first time something tries to build a config without naming
-one.
+features" for any config built without naming one.
 
 So the crate never lets it infer. `tls::default_provider()` is the one place
 the choice is made:
@@ -150,9 +158,14 @@ let config = rustls::ServerConfig::builder_with_provider(default_provider())
 ```
 
 or call `default_provider()` once at startup and let the install it performs
-cover the plain `builder()` calls that follow. A build without `tls-aws-lc`
-needs neither, because ring alone is unambiguous, but code written that way
-starts panicking the day someone turns the feature on.
+cover the plain `builder()` calls that follow. A build carrying one provider
+needs neither, because one provider is unambiguous, but code written that
+way starts panicking the day a second one joins the graph.
+
+`quinn` is declared `default-features = false` for the same reason: its
+defaults carry `rustls-ring`, which would put ring in an aws-lc-rs build the
+moment `http3` was on. Dropping them also drops `platform-verifier`, a
+client-side root store an HTTP/3 listener has no use for.
 
 Trade: ring builds anywhere with no C toolchain, which is why it is the
 default and why the CLI's static musl build works. aws-lc-rs is quicker at
@@ -165,11 +178,17 @@ From `.github/workflows/ci.yml`:
 
 ```text
 cargo check --all-targets
-cargo check --all-targets --no-default-features
+cargo check --all-targets --no-default-features --features tls-ring
+cargo check --all-targets --no-default-features --features tls-aws-lc
 cargo check --all-targets --features ws,grpc,multipart,client,lambda
 cargo test --features ws,grpc,multipart,client,lambda
 cargo test --no-default-features --features http3,tls-aws-lc --test http3_tls
 ```
 
-The last one is there because both providers on is the combination where
-rustls cannot infer, and an HTTP/3 listener is what hits it first.
+The last one is the one where rustls, tokio-rustls and quinn all have to
+agree on aws-lc-rs, and an HTTP/3 listener is what touches all three.
+
+A note on `--all-targets`: the dev-dependency `reqwest` is declared with
+`rustls-tls`, which asks for ring on its own account. Feature unification
+puts ring back in a test build of the aws-lc-rs combination. The library
+build, which is what a dependent resolves, carries one provider.

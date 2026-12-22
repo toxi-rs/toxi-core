@@ -1,10 +1,10 @@
 # TLS
 
-`toxi_core::tls` is always compiled. No feature is needed to serve HTTPS,
-because rustls and ring are not optional dependencies. The `tls-ring` and
-`tls-aws-lc` features choose the crypto provider, and
-[docs/features.md](features.md) explains why only one of those two does
-anything.
+`toxi_core::tls` is always compiled. No feature beyond the crypto provider
+is needed to serve HTTPS, because rustls is not an optional dependency.
+`tls-ring` is in the default feature set and `tls-aws-lc` is the other
+choice; a build with neither stops at a `compile_error!`. See
+[docs/features.md](features.md) for what each resolves.
 
 ## SecureServer
 
@@ -163,13 +163,19 @@ otherwise. It installs the result as the process default on the way past,
 and the install is idempotent, so a repeated one from this crate or another
 is ignored rather than failing.
 
+Only the provider named in the feature list is compiled, so aws-lc-rs means
+`--no-default-features --features h1,tls-aws-lc`. Cargo features add rather
+than replace, so naming `tls-aws-lc` with the defaults left on compiles ring
+beside it and chooses aws-lc-rs.
+
 Every rustls config in the crate goes through it: `TlsConfig`, `ClientTls`,
 `Server::listen_h3` and the HTTP/3 server's own `create_tls_config`.
 
 Code outside the crate that builds a rustls config by hand has to name the
 provider too, or rustls panics with "Could not automatically determine the
-process-level CryptoProvider from Rustls crate features" as soon as
-`tls-aws-lc` puts two providers in the build:
+process-level CryptoProvider from Rustls crate features" as soon as a second
+provider joins the build, from `tls-aws-lc` on top of the defaults or from
+another crate in the graph:
 
 ```rust,ignore
 let config = rustls::ServerConfig::builder_with_provider(toxi_core::tls::default_provider())

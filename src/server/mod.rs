@@ -526,9 +526,8 @@ where
             return Err(crate::error::Error::InternalServerError("No private keys found".to_string()));
         }
         
-        // Naming the provider rather than letting rustls infer it from
-        // crate features: with tls-aws-lc on, both are enabled and the
-        // inference panics instead of choosing.
+        // Named, not inferred. rustls infers from its own crate features,
+        // which say nothing about which provider this crate chose.
         let tls_config = ServerConfig::builder_with_provider(crate::tls::default_provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?

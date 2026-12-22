@@ -81,6 +81,13 @@
 //! WebSocket, multipart, Lambda, and the deadline and trace a call carries
 //! across a hop.
 
+// rustls is not optional here, so the build needs one of its providers.
+#[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc")))]
+compile_error!(
+    "toxi-core needs a rustls crypto provider: keep default features, or pass \
+     --features tls-ring or --features tls-aws-lc"
+);
+
 // ── Module declarations ──────────────────────────────────────────────
 
 /// Application boot coordinator and configuration.

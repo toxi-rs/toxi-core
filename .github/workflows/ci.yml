@@ -38,8 +38,11 @@ jobs:
       - name: Check, default features
         run: cargo check --all-targets
 
-      - name: Check, nothing on
-        run: cargo check --all-targets --no-default-features
+      - name: Check, nothing on but the crypto provider
+        run: cargo check --all-targets --no-default-features --features tls-ring
+
+      - name: Check, the other crypto provider on its own
+        run: cargo check --all-targets --no-default-features --features tls-aws-lc
 
       - name: Check, everything that ships
         run: cargo check --all-targets --features ws,grpc,multipart,client,lambda
@@ -47,7 +50,8 @@ jobs:
       - name: Test
         run: cargo test --features ws,grpc,multipart,client,lambda
 
-      # aws-lc-rs and ring both on is the combination where rustls cannot
-      # infer a provider, and it is the one an HTTP/3 server hits first.
+      # Every rustls user in the graph, quinn included, has to agree on
+      # aws-lc-rs here, and an HTTP/3 listener is the one that touches all
+      # of them.
       - name: Test HTTP/3 against the other crypto provider
         run: cargo test --no-default-features --features http3,tls-aws-lc --test http3_tls

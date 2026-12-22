@@ -92,7 +92,9 @@ impl TlsConfig {
 /// is what moving to rustls got rid of, and it breaks the static musl build
 /// the CLI ships. aws-lc-rs is quicker at AES-GCM, so the `tls-aws-lc`
 /// feature picks it for anyone serving enough TLS to care and able to carry
-/// the toolchain.
+/// the toolchain. Build it with default features off, so ring is left out:
+/// `--no-default-features --features h1,tls-aws-lc`. Named together,
+/// aws-lc-rs wins and both are compiled.
 pub fn default_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     #[cfg(feature = "tls-aws-lc")]
     let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -101,7 +103,7 @@ pub fn default_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     // post-quantum key exchange. There is no non-deprecated way to build a
     // ring provider, the backing type is private, so the choice is this line
     // or a C toolchain.
-    #[cfg(not(feature = "tls-aws-lc"))]
+    #[cfg(all(feature = "tls-ring", not(feature = "tls-aws-lc")))]
     #[allow(deprecated)]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
 

@@ -1,9 +1,9 @@
-//! The HTTP/3 listener builds its own TLS config, and used to let rustls
-//! infer the crypto provider from crate features. With `tls-aws-lc` on,
-//! both providers are enabled and the inference panics rather than
-//! choosing, so an HTTP/3 server went down on the line that configured it.
+//! The HTTP/3 listener builds its own TLS config and names the crypto
+//! provider rather than letting rustls infer one from crate features.
 //!
-//! Run it against the combination that broke:
+//! This runs it on the provider that is not the default, where quinn,
+//! tokio-rustls and rustls all have to agree on aws-lc-rs and ring is out
+//! of the build:
 //! `cargo test --no-default-features --features http3,tls-aws-lc --test http3_tls`
 
 #![cfg(feature = "http3")]
