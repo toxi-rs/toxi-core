@@ -2,6 +2,12 @@
 //!
 //! [`TlsConfig`] loads the certificate and decides what ALPN advertises;
 //! [`SecureServer`] in `server` does the listening.
+//!
+//! [`default_provider`] is the one place the rustls crypto provider is
+//! chosen, and code outside this crate that builds a rustls config by hand
+//! has to go through it too. `docs/tls.md` says why, along with the
+//! certificate formats each path accepts and the ALPN each listener
+//! advertises.
 
 mod server;
 

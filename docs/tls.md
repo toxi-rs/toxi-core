@@ -1,0 +1,184 @@
+# TLS
+
+`toxi_core::tls` is always compiled. No feature is needed to serve HTTPS,
+because rustls and ring are not optional dependencies. The `tls-ring` and
+`tls-aws-lc` features choose the crypto provider, and
+[docs/features.md](features.md) explains why only one of those two does
+anything.
+
+## SecureServer
+
+```rust,ignore
+impl<S> SecureServer<S>
+where
+    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+{
+    pub fn new(service: S) -> Self;
+    pub fn with_tls(self, tls_config: TlsConfig) -> Self;
+    pub fn with_http_version(self, version: HttpVersion) -> Self;
+    pub fn with_workers(self, count: usize) -> Self;
+    pub fn with_body_limit(self, max_bytes: usize) -> Self;
+    pub fn with_body_idle_timeout(self, idle: Duration) -> Self;
+    pub fn with_cors(self, cors_config: CorsConfig) -> Self;
+    pub fn max_connections(self, total: usize) -> Self;
+    pub fn raise_file_limit(self, raise: bool) -> Self;
+    pub fn reuse_port(self, share: bool) -> Self;
+    pub fn drain_delay(self, delay: Duration) -> Self;
+    pub fn shutdown_timeout(self, grace: Duration) -> Self;
+    pub async fn listen(self, addr: SocketAddr) -> Result<()>;
+}
+```
+
+```rust,no_run
+use std::net::SocketAddr;
+use toxi_core::tls::{SecureServer, TlsConfig};
+use toxi_core::{HttpVersion, Response, Result, Router};
+
+async fn hello() -> Result<Response> { Ok(Response::text("hi")) }
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let mut router = Router::new();
+    router.get("/", hello);
+
+    let addr: SocketAddr = "0.0.0.0:8443".parse().unwrap();
+    SecureServer::new(router)
+        .with_tls(TlsConfig::new("cert.pem", "key.pem"))
+        .with_http_version(HttpVersion::Auto)
+        .listen(addr)
+        .await
+}
+```
+
+`listen` takes a `SocketAddr` rather than `impl ListenAddr`, so a bare port
+or a string has to be parsed first. That is the one place the TLS listener
+differs from `Server::listen` at the call site.
+
+It is the only entry point. `SecureServer` with no `with_tls` call does not
+fail: it falls through to serving cleartext on the same address and logs
+that it is doing so, which is what a process fronted by a TLS-terminating
+proxy wants.
+
+| Setting | Default |
+| --- | --- |
+| TLS | none, falls back to cleartext |
+| HTTP version | `HttpVersion::Auto` |
+| workers | one per core, per listener |
+| body limit | 10 MB |
+| body idle timeout | 30 s |
+| CORS | none |
+| `max_connections` | derived, see [docs/server.md](server.md) |
+| `raise_file_limit` | on |
+| `reuse_port` | on |
+| `drain_delay` | zero |
+| `shutdown_timeout` | 30 s |
+
+`HttpVersion::Auto` is the default here even though the enum's own default
+is `Http1`, because a TLS listener can negotiate.
+
+`with_workers(0)`, `max_connections(0)` and a zero body idle timeout are
+each clamped to the smallest meaningful value rather than meaning
+unlimited.
+
+Everything the cleartext listener does operationally, the TLS one does the
+same way: one accept loop per core over SO_REUSEPORT with a current-thread
+runtime behind each, a 1024 backlog, `TCP_NODELAY` on every accepted
+socket, EMFILE survived with a 100 ms pause and a throttled log line, one
+shared connection semaphore sized to the whole process, and the same
+drain. Per connection it takes a 32 KiB read buffer cap, a 75 second head
+timeout, hyper upgrades, and HTTP/2 windows of 256 KiB per stream and 1 MiB
+per connection with a 30 second keepalive interval and a 20 second
+keepalive timeout.
+
+## ALPN
+
+| `HttpVersion` | Advertised |
+| --- | --- |
+| `Http1` | `http/1.1` |
+| `Http2` | `h2` |
+| `Auto` | `h2`, `http/1.1`, in that order |
+
+A listener advertises what it actually serves and nothing else. An h2-only
+client against an `Http1` listener is refused at the handshake with
+`NoApplicationProtocol` rather than handed an HTTP/1.1 connection it cannot
+use. On an `Auto` listener the negotiated protocol decides the connection:
+`h2` gets HTTP/2, anything else including no ALPN at all gets HTTP/1.1.
+
+`TlsConfig` on its own:
+
+```rust,ignore
+pub fn new(cert_path: impl Into<String>, key_path: impl Into<String>) -> Self;
+pub fn load_config(&self) -> Result<ServerConfig>;                              // h2, http/1.1
+pub fn load_config_with_alpn(&self, enable_alpn: bool) -> Result<ServerConfig>;
+pub fn load_config_for_protocols(&self, protocols: &[&[u8]]) -> Result<ServerConfig>;
+```
+
+`load_config_with_alpn(false)` advertises nothing, which an h2 client
+refuses outright. Reach for `load_config_for_protocols` when the listener
+is not one of the three `HttpVersion` shapes.
+
+## Certificates and keys
+
+Both are read from the paths `TlsConfig::new` was given, at `listen` time.
+A bad file is an `Error::InternalServerError` returned from `listen` before
+anything binds, never a panic.
+
+The certificate file may hold a full chain: every `CERTIFICATE` block is
+collected in file order, leaf first.
+
+The key file may be PKCS#1 (`BEGIN RSA PRIVATE KEY`), PKCS#8 (`BEGIN
+PRIVATE KEY`) or SEC1 (`BEGIN EC PRIVATE KEY`). The first key of any of
+those three kinds wins, and anything else in the file is skipped, so a
+combined certificate and key file works.
+
+A readable file with no certificate in it is not caught at load; the
+failure surfaces from rustls as "Failed to parse cert" or the equivalent
+from `with_single_cert`.
+
+The HTTP/3 path is narrower: it takes PEM **text** rather than paths, and
+it reads PKCS#8 keys only. A key that works with `TlsConfig` can fail there
+with "No private keys found".
+
+## Client certificates
+
+The server side does not verify them. Every server config in the crate is
+built `.with_no_client_auth()`, `SecureServer` takes a `TlsConfig` rather
+than a `rustls::ServerConfig`, and there is no verifier hook, so server
+side mTLS means not going through `SecureServer`.
+
+The client side does present them. `ClientTls::client_auth_pem(cert, key)`
+attaches a chain and key for the server to ask for, and both the HTTP
+client and the gRPC client take a `ClientTls`. See
+[docs/client.md](client.md).
+
+## The crypto provider
+
+```rust,ignore
+pub fn default_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider>;
+```
+
+One place, one decision: aws-lc-rs when `tls-aws-lc` is on, ring
+otherwise. It installs the result as the process default on the way past,
+and the install is idempotent, so a repeated one from this crate or another
+is ignored rather than failing.
+
+Every rustls config in the crate goes through it: `TlsConfig`, `ClientTls`,
+`Server::listen_h3` and the HTTP/3 server's own `create_tls_config`.
+
+Code outside the crate that builds a rustls config by hand has to name the
+provider too, or rustls panics with "Could not automatically determine the
+process-level CryptoProvider from Rustls crate features" as soon as
+`tls-aws-lc` puts two providers in the build:
+
+```rust,ignore
+let config = rustls::ServerConfig::builder_with_provider(toxi_core::tls::default_provider())
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)?;
+```
+
+Calling `default_provider()` once at startup also covers the plain
+`builder()` calls that follow, through the install it performs, but the
+explicit form is what the crate uses everywhere and what survives someone
+reordering startup.

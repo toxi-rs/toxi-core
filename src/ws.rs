@@ -5,6 +5,10 @@
 //! socket, and replies queued meanwhile go out in a single write once there
 //! is nothing left to hand over. A handler written one message at a time
 //! still answers a pipelined client one wakeup at a time.
+//!
+//! The handshake itself is [`WebSocketUpgrade`](crate::WebSocketUpgrade),
+//! which is compiled whatever the features; this module is what turns the
+//! upgraded stream into frames. `docs/websocket.md` has both halves.
 
 use std::future::poll_fn;
 use std::task::Poll;

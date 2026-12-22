@@ -1,4 +1,37 @@
 //! The request, response and body types every handler sees.
+//!
+//! [`ToxiRequest`] is `http::Request<Body>` and nothing more.
+//! [`ToxiResponse`] is a newtype over `http::Response<Body>` that adds the
+//! constructors in [`response`](crate::response) and derefs to the inner
+//! response, so the whole `http` API is still there. Both are re-exported
+//! at the crate root as `Request` and `Response`.
+//!
+//! [`Body`] is a concrete enum rather than a trait object, so an empty
+//! body, bytes already in hand and hyper's incoming stream each cost no
+//! allocation. `BoxBody` and `ToxiBody` name the same type.
+//!
+//! ```rust
+//! use toxi_core::{Body, Response};
+//! use http_body::Body as _;
+//!
+//! assert!(Body::empty().is_end_stream());
+//! assert_eq!(Body::from("hello").size_hint().exact(), Some(5));
+//!
+//! let (_tx, streamed) = Body::channel();
+//! assert_eq!(streamed.size_hint().exact(), None);
+//!
+//! let res = Response::new(http::Response::new(Body::from("hi")));
+//! assert_eq!(res.status(), http::StatusCode::OK);
+//! ```
+//!
+//! A body that ends normally and one that fails are different things on the
+//! wire: the first gets its terminator, the second withholds it and the
+//! connection closes. [`BodyError`] is how a handler says the second one,
+//! through [`BodySender::abort`] or an `Err` item from
+//! [`Body::from_stream`]. [`BodyClosed`] is the other direction: nothing is
+//! reading any more, which is usually the client hanging up.
+//!
+//! See `docs/responses.md`.
 
 mod body;
 

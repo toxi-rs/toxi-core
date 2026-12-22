@@ -4,13 +4,13 @@
 //! upload is never held in memory in full unless the handler asks for it.
 //! A file can go straight to disk without the server ever having all of it.
 //!
-//! ```rust,ignore
-//! use toxi::prelude::*;
-//! use toxi::multipart::Multipart;
+//! ```rust
+//! use toxi_core::multipart::Multipart;
+//! use toxi_core::{Response, Result};
 //!
 //! async fn upload(mut form: Multipart) -> Result<Response> {
 //!     let mut saved = Vec::new();
-//!     while let Some(mut field) = form.next_field().await? {
+//!     while let Some(field) = form.next_field().await? {
 //!         match field.name() {
 //!             // A small text field, with a visible bound.
 //!             Some("caption") => { let _ = field.text().await?; }
@@ -35,6 +35,9 @@
 //! defaults are in [`Limits::default`]. [`Field::chunk`] is the only way
 //! past the per-field bound, and it is the one that hands the bytes
 //! straight on.
+//!
+//! `docs/multipart.md` has the whole reference, including what
+//! [`safe_file_name`] does to a name and what `save_in` refuses.
 //!
 //! # Filenames
 //!

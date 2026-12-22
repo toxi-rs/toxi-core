@@ -43,7 +43,7 @@ performs. Without the feature, `WebSocketUpgrade` still exists and still
 completes the handshake, handing the handler a raw `hyper::upgrade::Upgraded`;
 `ws` is what adds `ws::WebSocket` and the message type on top of it.
 
-See `docs/websocket.md`.
+See [docs/websocket.md](websocket.md).
 
 ## grpc
 
@@ -55,7 +55,7 @@ It brings `prost` for message encoding, and hyper's client half plus the
 Mozilla root set because a service that serves gRPC is usually calling one,
 often over TLS.
 
-See `docs/grpc.md`.
+See [docs/grpc.md](grpc.md).
 
 ## multipart
 
@@ -63,7 +63,7 @@ See `docs/grpc.md`.
 an upload is never held whole unless the handler asks for it. `tokio/fs`
 comes with it, for `Field::save_in` and `Field::save_to`.
 
-See `docs/multipart.md`.
+See [docs/multipart.md](multipart.md).
 
 ## client
 
@@ -72,7 +72,7 @@ A pooled HTTP client on the same hyper the server runs on, carrying the same
 copy. It is the cheapest of the optional features because almost everything
 it needs is already in the tree.
 
-See `docs/client.md`.
+See [docs/client.md](client.md).
 
 ## lambda
 
@@ -80,7 +80,7 @@ An AWS Lambda custom runtime. The runtime API client is HTTP/1.1 over tokio
 with a kept-warm connection, written against `httparse`, which `h1` already
 uses, so the feature adds no dependency at all.
 
-See `docs/lambda.md`.
+See [docs/lambda.md](lambda.md).
 
 ## http3
 
@@ -88,13 +88,15 @@ HTTP/3 over QUIC, through `quinn` and `h3`. It is the expensive one: 26
 crates, including `quinn`, `h3`, `h3-quinn` and their transport stack, which
 is why it is not in the facade's `full` either.
 
-It works, and it is not finished. One `quinn::Endpoint` means one UDP socket
-with none of the SO_REUSEPORT fan out the TCP paths have; there is no
-graceful shutdown and no GOAWAY; there is no h3spec coverage; and there is
-no 0-RTT or datagram support, with quinn's transport parameters left at
-their defaults.
+It works, and it is not finished. One `quinn::Endpoint` means one UDP
+socket with none of the SO_REUSEPORT fan out the TCP paths have; there is
+no graceful shutdown and no GOAWAY; there is no connection cap; bodies and
+responses are buffered rather than streamed; there is no h3spec coverage;
+and there is no 0-RTT or datagram support, with quinn's transport
+parameters left at their defaults.
 
-See `docs/server.md`.
+[docs/server.md](server.md) has the whole list and the shape to use
+instead of `Server::listen_h3` for the TCP side.
 
 ## tls-ring and tls-aws-lc
 

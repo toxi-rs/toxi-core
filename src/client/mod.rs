@@ -20,7 +20,7 @@
 //!
 //! Retry and the circuit breaker are not on by default, because both change
 //! how much traffic a failing downstream gets and that is the caller's call.
-//! Both are one line.
+//! Both are one line. `docs/client.md` is the full reference.
 //!
 //! ## Calling another service
 //!

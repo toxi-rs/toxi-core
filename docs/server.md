@@ -286,28 +286,63 @@ Measured, 20,000 idle connections cost 1,799 bytes each.
 
 Behind the `http3` feature.
 
-`Server::listen_h3(self, addr, cert_pem: &str, key_pem: &str)` runs an
-HTTP/1.1 listener on the TCP side of the address and an HTTP/3 listener on
-the UDP side. The certificate and key are PEM text rather than paths, and
-the key must be **PKCS#8**: the h3 path reads `pkcs8_private_keys` only,
-where `TlsConfig` on the TCP side also takes PKCS#1 and SEC1.
+```rust,ignore
+// the HTTP/3 half on its own
+impl<S> Http3Server<S> {
+    pub fn new(service: S) -> Self;
+    pub fn with_body_limit(self, max_bytes: usize) -> Self;   // 10 MB default
+    pub async fn listen(self, addr: SocketAddr, tls_config: rustls::ServerConfig) -> Result<()>;
+}
 
-`Http3Server::listen(addr, tls_config)` is the HTTP/3 half on its own, and
-it sets the `h3` ALPN itself rather than trusting the caller, because a
-QUIC handshake with no ALPN is refused by every HTTP/3 client.
+pub fn http3_server::create_tls_config(cert_pem: &str, key_pem: &str) -> Result<rustls::ServerConfig>;
 
-Both build their rustls config through `tls::default_provider()` rather
-than letting rustls infer a provider from crate features, which is what
-makes the `http3` plus `tls-aws-lc` combination work.
+// both halves on one address
+impl<S> Server<S> {
+    pub async fn listen_h3(self, addr: impl ListenAddr, cert_pem: &str, key_pem: &str) -> Result<()>;
+}
+```
+
+`listen_h3` is the only name; there is no `listen_http3`. It takes PEM
+**text** rather than paths, and the key has to be **PKCS#8**: the h3 path
+reads `pkcs8_private_keys` only, where `TlsConfig` on the TCP side also
+takes PKCS#1 and SEC1.
+
+`Http3Server::listen` forces the `h3` ALPN itself rather than trusting the
+caller, replacing the whole list when `h3` is not already in it, because a
+QUIC handshake with no ALPN is refused by every HTTP/3 client. Both it and
+`listen_h3` build their rustls config through `tls::default_provider()`
+rather than letting rustls infer a provider from crate features, which is
+what makes the `http3` plus `tls-aws-lc` combination work.
 `tests/http3_tls.rs` covers it, and CI runs that pair.
 
-One task is spawned per request stream, so the 64 concurrent streams a
-client is free to open are answered concurrently. Request bodies and
-response trailers both cross, the latter being where gRPC puts its status.
-`Http3Server::with_body_limit` matches the cap the TCP paths take.
+One task is spawned per QUIC connection and one per request stream, so the
+64 concurrent streams a client is free to open are answered concurrently
+rather than in series. Request bodies and response trailers both cross,
+the latter being where gRPC puts its status.
 
-What it does not do yet: one `quinn::Endpoint` means a single UDP socket,
-with none of the SO_REUSEPORT fan out the TCP paths have; there is no
-graceful shutdown and no GOAWAY; there is no h3spec compliance coverage;
-and there is no 0-RTT or datagram support, with quinn's transport
-parameters left at their defaults.
+What to know before reaching for it:
+
+- One `quinn::Endpoint` means one UDP socket, with none of the
+  SO_REUSEPORT fan out the TCP paths have, and quinn's transport
+  parameters are left at their defaults. No 0-RTT, no datagrams.
+- There is no graceful shutdown and no GOAWAY. The accept loop ends when
+  the endpoint does.
+- There is no connection or stream cap on this path.
+- The request body and the whole response are buffered in memory, so
+  `Response::stream` and `Response::event_stream` are collected to
+  completion before the head goes out. Streaming does not stream over
+  HTTP/3.
+- A body over the limit gets a 413 with an empty body, rather than the
+  JSON `error_body` the TCP paths send.
+- There is no h3spec compliance coverage.
+- The HTTP/1.1 listener that `listen_h3` runs beside the QUIC one serves
+  **cleartext** on the TCP side of the same address, and it is a plain
+  `TcpListener` with none of the tuning the real cleartext path has: no
+  SO_REUSEPORT, the OS default backlog, no read buffer cap, no head
+  timeout and so no slowloris protection, no connection cap, no body
+  limit, no idle timeouts and no graceful shutdown. A bind failure there
+  is logged rather than returned. Put a real `Server` or `SecureServer` on
+  the TCP side instead and use `Http3Server::listen` for the UDP side.
+- `listen_h3` gives no way to set the body limit, so it is always the
+  10 MB default. `Http3Server::with_body_limit` is reachable only from the
+  standalone form.

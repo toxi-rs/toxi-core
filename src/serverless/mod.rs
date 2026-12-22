@@ -9,6 +9,9 @@
 //! Nothing here starts an accept loop or a worker thread. One invocation runs
 //! at a time inside a function sandbox, so a second runtime would only cost
 //! memory the sandbox is billed for.
+//!
+//! `docs/lambda.md` has the payload formats and how each is detected, the
+//! cookie and binary body rules, and the 6 MB response cap.
 
 mod client;
 pub mod event;

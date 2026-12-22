@@ -4,16 +4,43 @@
 //! status carried in trailers. Toxi already serves h2c and h2-over-TLS, so
 //! this module only adds the framing and the trailer half.
 //!
-//! ```rust,ignore
-//! router.post("/benchmark.BenchmarkService/GetSum", grpc::unary(|r: SumRequest| async move {
-//!     Ok(SumReply { result: r.a + r.b })
-//! }));
+//! ```rust
+//! use toxi_core::{Result, Router, grpc};
+//!
+//! #[derive(Clone, PartialEq, prost::Message)]
+//! struct SumRequest {
+//!     #[prost(uint64, tag = "1")]
+//!     a: u64,
+//!     #[prost(uint64, tag = "2")]
+//!     b: u64,
+//! }
+//!
+//! #[derive(Clone, PartialEq, prost::Message)]
+//! struct SumReply {
+//!     #[prost(uint64, tag = "1")]
+//!     result: u64,
+//! }
+//!
+//! let mut router = Router::new();
+//! router.post(
+//!     "/benchmark.BenchmarkService/GetSum",
+//!     grpc::unary(|r: SumRequest| async move {
+//!         Result::Ok(SumReply { result: r.a + r.b })
+//!     }),
+//! );
 //! ```
+//!
+//! The listener has to speak h2, so that is `HttpVersion::Auto` on a
+//! `Server` or a `SecureServer`.
 //!
 //! [`unary`] is one message each way. [`server_stream`], [`client_stream`]
 //! and [`bidi_stream`] are the other three shapes, [`GrpcClient`] is the
 //! calling half of all of them, and [`ServerReflection`] is what lets a
 //! client find the method set without being handed the `.proto`.
+//!
+//! The crate's full gRPC reference is `docs/grpc.md`: the status mappings
+//! both ways, the three different deadline outcomes, reflection and
+//! health.
 
 use bytes::{Bytes, BytesMut, BufMut};
 use http::{HeaderMap, HeaderValue};

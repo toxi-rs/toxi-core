@@ -36,13 +36,23 @@ impl ReqBody {
 
 /// One call, not yet sent.
 ///
-/// ```rust,ignore
+/// Nothing here returns a `Result`. A body that will not serialize, or a
+/// header name that is not one, is held on the builder and comes back out
+/// of [`send`](Self::send) as a [`ClientError::Request`], so the chain
+/// stays unbroken.
+///
+/// ```rust,no_run
+/// # use toxi_core::client::{Client, ClientResponse, ClientError};
+/// # async fn run(client: Client, rid: &str, order: &serde_json::Value)
+/// #     -> Result<ClientResponse, ClientError> {
 /// let res = client
 ///     .post("http://orders.internal/orders")
 ///     .header("x-request-id", rid)
-///     .json(&order)?
+///     .json(order)
 ///     .send()
 ///     .await?;
+/// # Ok(res)
+/// # }
 /// ```
 pub struct RequestBuilder {
     client: Client,
