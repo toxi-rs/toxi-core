@@ -9,6 +9,7 @@
 //! certificate formats each path accepts and the ALPN each listener
 //! advertises.
 
+mod accept;
 mod server;
 
 /// What an outbound TLS connection trusts, and what it presents.
