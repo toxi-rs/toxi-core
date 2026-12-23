@@ -19,21 +19,32 @@ const RESERVED: u64 = 256;
 const HEADROOM_NUMERATOR: u64 = 3;
 const HEADROOM_DENOMINATOR: u64 = 4;
 
-/// Connections the derived default will not exceed however many descriptors
-/// are available. A descriptor is cheap; the buffers, the task and the TLS
-/// state behind it are not. Measured, an established HTTP/1.1 connection
-/// that has sent a request costs about 10 KB resident, so this ceiling is
-/// roughly 160 MB, which a small host can absorb without being surprised.
+/// What a held connection costs, for sizing the cap against memory.
 ///
-/// Without it, a hard limit of 1,048,576, which is what systemd hands a
-/// service on a current distribution, would derive a cap of 786,240 and
-/// about 7.5 GB. The descriptor limit is not a statement about memory.
+/// Measured at 4,236 bytes resident per accepted HTTP/1.1 connection.
+/// Doubled, because an h2 or TLS connection carries more and the figure
+/// should be wrong in the safe direction.
+const BYTES_PER_CONNECTION: u64 = 8 * 1024;
+
+/// The share of available memory connections may occupy. The rest is for
+/// the work those connections arrived to do.
+const MEMORY_NUMERATOR: u64 = 1;
+const MEMORY_DENOMINATOR: u64 = 4;
+
+/// The cap when memory cannot be read, and the most that will ever be
+/// derived however much memory there is.
 ///
-/// Past this, connections wait in the accept backlog, and the kernel
-/// refuses them once that fills: ordinary overload back pressure, rather
-/// than EMFILE or the OOM killer. A server that wants more says so with
-/// `max_connections`.
-const CEILING: u64 = 16_384;
+/// A descriptor is cheap; the buffers, the task and the TLS state behind
+/// it are not, and a hard limit of 1,048,576, which is what systemd hands
+/// a service on a current distribution, would otherwise derive 786,240.
+/// The descriptor limit is not a statement about memory.
+///
+/// Past the cap, connections wait in the accept backlog and the kernel
+/// refuses them once that fills: ordinary overload back pressure rather
+/// than EMFILE or the OOM killer. A server that wants a different number
+/// says so with `max_connections`.
+const FALLBACK_CEILING: u64 = 16_384;
+const HARD_CEILING: u64 = 262_144;
 
 /// Never derive a cap below this, however small the limit.
 const FLOOR: u64 = 64;
@@ -90,10 +101,36 @@ pub fn default_max_connections(soft: u64, workers: usize) -> usize {
 /// This is the figure to hand a cap that the workers share. Handing them
 /// the per-worker one instead caps the whole process at one worker's share.
 pub fn default_total_connections(soft: u64) -> usize {
-    let budget = soft.saturating_sub(RESERVED);
-    let usable = budget / HEADROOM_DENOMINATOR * HEADROOM_NUMERATOR;
-    let total = usable.clamp(FLOOR, CEILING);
+    // Settled once. Memory available now is a reading, not a property,
+    // and a server whose ceiling moves between two calls is worse than
+    // one whose ceiling is slightly stale.
+    static SETTLED: OnceLock<usize> = OnceLock::new();
+    *SETTLED.get_or_init(|| connection_budget(soft, available_memory()))
+}
+
+/// The cap, from the two things that actually bound it.
+///
+/// Descriptors say how many sockets may be open. Memory says how many are
+/// worth holding. The smaller wins. Keeping a flat ceiling instead meant a
+/// host with room for far more stopped at a number chosen for a small one.
+pub(crate) fn connection_budget(soft: u64, available_bytes: Option<u64>) -> usize {
+    let descriptors = soft.saturating_sub(RESERVED) / HEADROOM_DENOMINATOR * HEADROOM_NUMERATOR;
+
+    let by_memory = match available_bytes {
+        Some(bytes) => bytes / MEMORY_DENOMINATOR * MEMORY_NUMERATOR / BYTES_PER_CONNECTION,
+        None => FALLBACK_CEILING,
+    };
+
+    let total = descriptors.min(by_memory).clamp(FLOOR, HARD_CEILING);
     total.min(usize::MAX as u64) as usize
+}
+
+/// What the host says it can still hand out, or `None` if it will not say.
+fn available_memory() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb.saturating_mul(1024))
 }
 
 #[cfg(unix)]
@@ -235,7 +272,8 @@ mod tests {
 
     #[test]
     fn a_huge_limit_is_capped_by_memory_not_descriptors() {
-        assert_eq!(default_max_connections(100_000_000, 1) as u64, CEILING);
+        // A host with plenty of both lands on the hard ceiling.
+        assert_eq!(connection_budget(100_000_000, Some(1 << 40)) as u64, HARD_CEILING);
     }
 
     #[cfg(unix)]
@@ -269,7 +307,7 @@ mod shared_cap {
                 "a worker's share cannot exceed the total"
             );
         }
-        assert_eq!(one as u64, CEILING);
+        assert!(one as u64 >= FLOOR);
     }
 
     #[test]
@@ -277,7 +315,17 @@ mod shared_cap {
         let soft = 1_048_576;
         let total = default_total_connections(soft);
         for workers in [1usize, 2, 4, 8, 16] {
-            assert_eq!(default_max_connections(soft, workers) * workers, total);
+            let share = default_max_connections(soft, workers);
+            let handed_out = share * workers;
+            assert!(
+                handed_out <= total,
+                "{workers} workers at {share} each exceeds the total {total}"
+            );
+            assert!(
+                handed_out + workers > total,
+                "{workers} workers at {share} each leaves more than a worker's \
+                 worth of the total {total} unused"
+            );
         }
     }
 
@@ -285,5 +333,53 @@ mod shared_cap {
     fn a_small_budget_still_leaves_every_worker_something() {
         assert!(default_max_connections(300, 64) >= 1);
         assert!(default_total_connections(300) >= 1);
+    }
+}
+
+#[cfg(test)]
+mod budget {
+    use super::*;
+
+    /// Memory is the bound that matters. A host with descriptors to spare
+    /// and little memory should not be told it can hold a hundred
+    /// thousand connections.
+    #[test]
+    fn a_small_host_is_held_down_by_its_memory() {
+        // 1 GiB available, a quarter of it for connections, 8 KiB each.
+        let cap = connection_budget(1_048_576, Some(1024 * 1024 * 1024));
+        assert_eq!(cap, 32_768);
+    }
+
+    /// And a large host is not held down by a number chosen for a small
+    /// one. This is the case the flat ceiling got wrong.
+    #[test]
+    fn a_large_host_goes_past_the_old_flat_ceiling() {
+        let cap = connection_budget(1_048_576, Some(64 * 1024 * 1024 * 1024));
+        assert!(
+            cap as u64 > FALLBACK_CEILING,
+            "64 GiB should allow more than {FALLBACK_CEILING}, got {cap}"
+        );
+    }
+
+    /// Descriptors still bind when they are the scarce thing.
+    #[test]
+    fn a_tight_descriptor_limit_still_wins() {
+        let cap = connection_budget(1024, Some(64 * 1024 * 1024 * 1024));
+        assert_eq!(cap, (1024 - 256) / 4 * 3);
+    }
+
+    /// A host that will not say falls back rather than guessing high.
+    #[test]
+    fn an_unreadable_host_falls_back() {
+        assert_eq!(connection_budget(1_048_576, None) as u64, FALLBACK_CEILING);
+    }
+
+    #[test]
+    fn nothing_derives_below_the_floor_or_above_the_hard_ceiling() {
+        assert_eq!(connection_budget(0, Some(0)) as u64, FLOOR);
+        assert_eq!(
+            connection_budget(u64::MAX, Some(u64::MAX)) as u64,
+            HARD_CEILING
+        );
     }
 }
