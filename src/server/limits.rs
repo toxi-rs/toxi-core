@@ -36,15 +36,17 @@ const MEMORY_DENOMINATOR: u64 = 4;
 ///
 /// A descriptor is cheap; the buffers, the task and the TLS state behind
 /// it are not, and a hard limit of 1,048,576, which is what systemd hands
-/// a service on a current distribution, would otherwise derive 786,240.
-/// The descriptor limit is not a statement about memory.
+/// a service on a current distribution, would otherwise derive 786,240 on
+/// a host with no memory to back them. The descriptor limit is not a
+/// statement about memory, which is why memory is the other term and the
+/// only ceiling: a flat one above it only ever overrides a host that
+/// really does have the room.
 ///
 /// Past the cap, connections wait in the accept backlog and the kernel
 /// refuses them once that fills: ordinary overload back pressure rather
 /// than EMFILE or the OOM killer. A server that wants a different number
 /// says so with `max_connections`.
 const FALLBACK_CEILING: u64 = 16_384;
-const HARD_CEILING: u64 = 262_144;
 
 /// Never derive a cap below this, however small the limit.
 const FLOOR: u64 = 64;
@@ -121,7 +123,9 @@ pub(crate) fn connection_budget(soft: u64, available_bytes: Option<u64>) -> usiz
         None => FALLBACK_CEILING,
     };
 
-    let total = descriptors.min(by_memory).clamp(FLOOR, HARD_CEILING);
+    // No ceiling past this point. Memory is the ceiling: a flat one on top
+    // of it only ever overrides a host that really does have the room.
+    let total = descriptors.min(by_memory).max(FLOOR);
     total.min(usize::MAX as u64) as usize
 }
 
@@ -272,8 +276,10 @@ mod tests {
 
     #[test]
     fn a_huge_limit_is_capped_by_memory_not_descriptors() {
-        // A host with plenty of both lands on the hard ceiling.
-        assert_eq!(connection_budget(100_000_000, Some(1 << 40)) as u64, HARD_CEILING);
+        // 1 TiB available, a quarter of it at 8 KiB a connection, which is
+        // far below what those descriptors would otherwise allow.
+        let cap = connection_budget(100_000_000, Some(1 << 40));
+        assert_eq!(cap as u64, (1u64 << 40) / 4 / BYTES_PER_CONNECTION);
     }
 
     #[cfg(unix)]
@@ -375,11 +381,18 @@ mod budget {
     }
 
     #[test]
-    fn nothing_derives_below_the_floor_or_above_the_hard_ceiling() {
+    fn nothing_derives_below_the_floor() {
         assert_eq!(connection_budget(0, Some(0)) as u64, FLOOR);
-        assert_eq!(
-            connection_budget(u64::MAX, Some(u64::MAX)) as u64,
-            HARD_CEILING
-        );
+    }
+
+    /// A host with the memory for a million should be allowed a million.
+    /// A flat ceiling on top of the memory term only ever overrides a host
+    /// that really does have the room, and it cost four fifths of the
+    /// arena's held-connection profile.
+    #[test]
+    fn a_host_with_room_for_a_million_gets_it() {
+        // 32 GiB available: a quarter of it at 8 KiB each is 1,048,576.
+        let cap = connection_budget(4_194_304, Some(32 * 1024 * 1024 * 1024));
+        assert!(cap >= 1_000_000, "expected at least a million, got {cap}");
     }
 }
