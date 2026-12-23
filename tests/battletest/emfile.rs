@@ -9,7 +9,17 @@ use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+// CARGO_TARGET_DIR moves the example out of the crate, and the old
+// manifest-relative guess then missed it and skipped the whole module.
 fn server_binary() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors() {
+            let candidate = dir.join("examples").join("battletest_server");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target/debug/examples/battletest_server")
 }
