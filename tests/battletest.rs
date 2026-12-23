@@ -18,6 +18,8 @@
 mod common;
 #[path = "battletest/deadlock.rs"]
 mod deadlock;
+#[path = "battletest/mtls.rs"]
+mod mtls;
 #[path = "battletest/fuzz.rs"]
 mod fuzz;
 #[path = "battletest/headers.rs"]

@@ -117,6 +117,8 @@ use. On an `Auto` listener the negotiated protocol decides the connection:
 
 ```rust,ignore
 pub fn new(cert_path: impl Into<String>, key_path: impl Into<String>) -> Self;
+pub fn require_client_auth(self, ca_path: impl Into<String>) -> Self;
+pub fn request_client_auth(self, ca_path: impl Into<String>) -> Self;
 pub fn load_config(&self) -> Result<ServerConfig>;                              // h2, http/1.1
 pub fn load_config_with_alpn(&self, enable_alpn: bool) -> Result<ServerConfig>;
 pub fn load_config_for_protocols(&self, protocols: &[&[u8]]) -> Result<ServerConfig>;
@@ -150,15 +152,89 @@ with "No private keys found".
 
 ## Client certificates
 
-The server side does not verify them. Every server config in the crate is
-built `.with_no_client_auth()`, `SecureServer` takes a `TlsConfig` rather
-than a `rustls::ServerConfig`, and there is no verifier hook, so server
-side mTLS means not going through `SecureServer`.
+```rust,no_run
+use std::net::SocketAddr;
+use toxi_core::tls::{PeerIdentity, SecureServer, TlsConfig};
+use toxi_core::{Response, Result, Router};
 
-The client side does present them. `ClientTls::client_auth_pem(cert, key)`
-attaches a chain and key for the server to ask for, and both the HTTP
-client and the gRPC client take a `ClientTls`. See
-[docs/client.md](client.md).
+async fn whoami(peer: PeerIdentity) -> Result<Response> {
+    Ok(Response::text(peer.common_name().unwrap_or_default()))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let mut router = Router::new();
+    router.get("/whoami", whoami);
+
+    let addr: SocketAddr = "0.0.0.0:8443".parse().unwrap();
+    SecureServer::new(router)
+        .with_tls(
+            TlsConfig::new("cert.pem", "key.pem")
+                .require_client_auth("client-ca.pem"),
+        )
+        .listen(addr)
+        .await
+}
+```
+
+`require_client_auth(ca_path)` refuses the handshake when the client
+presents no certificate, or one that chain does not sign.
+`request_client_auth(ca_path)` asks for one and serves the client either
+way, so the listener is "anonymous or known" rather than "anything goes":
+a certificate that is presented still has to come off that CA.
+
+The trust root is the whole of the decision, so keep it to the issuers
+that should be able to reach this listener. The public roots there would
+admit anyone holding any certificate.
+
+| Client | `require_client_auth` | `request_client_auth` | neither |
+| --- | --- | --- | --- |
+| no certificate | `CertificateRequired` alert | served, no `PeerIdentity` | served |
+| signed by the CA | served, `PeerIdentity` | served, `PeerIdentity` | served, not asked for |
+| signed by another CA | `UnknownCA` alert | `UnknownCA` alert | served, not asked for |
+
+### Reading the peer
+
+```rust,ignore
+pub struct PeerIdentity { /* ... */ }
+
+impl PeerIdentity {
+    pub fn chain(&self) -> &[CertificateDer<'static>];   // leaf first
+    pub fn leaf(&self) -> &CertificateDer<'static>;
+    pub fn common_name(&self) -> Option<String>;
+}
+```
+
+`PeerIdentity` is a `FromRequest` extractor, so a handler takes it as an
+argument, and it is in the request extensions under its own type for
+middleware. It is there only when the handshake verified a certificate,
+so extracting it on a listener with no client auth, on a cleartext
+listener, or on an optional-auth connection from a client that presented
+nothing, is a `401` rather than a panic.
+
+`common_name` walks the leaf to the subject field and reads the CN from
+it, structurally rather than by searching for the OID, so the issuer's CN
+a few fields earlier is not mistaken for it. It answers `None` for a
+subject with no CN and for a CN stored as a BMPString. Anything beyond
+that, SANs, extensions, validity dates, is the application's to parse off
+`leaf()` with whichever X.509 crate it already carries: this crate does
+not add one.
+
+A CN is a label. What makes it worth trusting is the CA that signed it,
+which is why the trust root rather than the name is the setting that
+matters.
+
+### The client side
+
+`ClientTls::client_auth_pem(cert, key)` attaches a chain and key for a
+server to ask for, and both the HTTP client and the gRPC client take a
+`ClientTls`. See [docs/client.md](client.md).
+
+### Everything else
+
+`Http3Server` and `create_tls_config` still build `with_no_client_auth`,
+so mTLS is TCP only. Over HTTP/3, hand `Http3Server::listen` a
+`rustls::ServerConfig` you built yourself.
 
 ## The crypto provider
 

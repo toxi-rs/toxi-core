@@ -20,6 +20,7 @@ pub struct BodyAdapter<S> {
     // ever read, so every server accepted a body of any size.
     max_body_size: usize,
     body_idle: Option<std::time::Duration>,
+    peer: Option<crate::tls::PeerIdentity>,
 }
 
 /// CORS headers resolved once at configuration time.
@@ -63,6 +64,7 @@ impl<S> BodyAdapter<S> {
             cors: None,
             max_body_size: 0,
             body_idle: None,
+            peer: None,
         }
     }
 
@@ -76,6 +78,14 @@ impl<S> BodyAdapter<S> {
     /// means no idle limit.
     pub fn with_body_idle_timeout(mut self, idle: std::time::Duration) -> Self {
         self.body_idle = Some(idle);
+        self
+    }
+
+    /// The client certificate this connection's handshake verified, put
+    /// in every request's extensions. One per connection, not per
+    /// request, because that is where the handshake is.
+    pub fn with_peer_identity(mut self, peer: Option<crate::tls::PeerIdentity>) -> Self {
+        self.peer = peer;
         self
     }
 
@@ -162,6 +172,9 @@ where
         if let Some(idle) = body_idle {
             req.extensions_mut().insert(crate::extract::BodyIdle(idle));
         }
+        if let Some(peer) = &self.peer {
+            req.extensions_mut().insert(peer.clone());
+        }
         let fut = self.inner.call(req);
         let cors = self.cors.clone();
 
@@ -170,7 +183,7 @@ where
                 Ok(response) => {
                     let mut hyper_response: hyper::Response<crate::types::BoxBody> = response.into();
                     // Add CORS headers to successful responses
-                    let adapter = BodyAdapter { inner: (), cors: cors.clone(), max_body_size: 0, body_idle: None };
+                    let adapter = BodyAdapter { inner: (), cors: cors.clone(), max_body_size: 0, body_idle: None, peer: None };
                     adapter.add_cors_to_response(&mut hyper_response);
                     Ok(hyper_response)
                 },
@@ -182,7 +195,7 @@ where
                     // codec answered JSON for the same handler.
                     let mut error_response: hyper::Response<crate::types::BoxBody> =
                         ToxiResponse::from(error).into();
-                    let adapter = BodyAdapter { inner: (), cors, max_body_size: 0, body_idle: None };
+                    let adapter = BodyAdapter { inner: (), cors, max_body_size: 0, body_idle: None, peer: None };
                     adapter.add_cors_to_response(&mut error_response);
                     Ok(error_response)
                 }

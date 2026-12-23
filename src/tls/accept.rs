@@ -169,7 +169,7 @@ async fn serve_tls_connection<S>(
         }
     };
 
-    // Read the negotiated protocol before the stream moves into TokioIo.
+    // Both of these are read before the stream moves into TokioIo.
     let negotiated = if matches!(secured.http_version, HttpVersion::Auto) {
         match tls_stream.get_ref().1.alpn_protocol() {
             Some(b"h2") => HttpVersion::Http2,
@@ -178,12 +178,21 @@ async fn serve_tls_connection<S>(
     } else {
         secured.http_version
     };
+    // Present only where the config asked for a certificate, and rustls
+    // has already checked it against the trust root by this point.
+    let peer = tls_stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .filter(|chain| !chain.is_empty())
+        .map(|chain| crate::tls::PeerIdentity::new(chain.to_vec()));
 
     let io = TokioIo::new(tls_stream);
     let service = BodyAdapter::new(secured.service)
         .with_cors(secured.cors)
         .with_body_limit(secured.max_body_size)
-        .with_body_idle_timeout(secured.body_idle);
+        .with_body_idle_timeout(secured.body_idle)
+        .with_peer_identity(peer);
     let hyper_service = TowerToHyperService::new(service);
 
     let result = match negotiated {

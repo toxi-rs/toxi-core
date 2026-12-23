@@ -1,7 +1,9 @@
 //! HTTPS and HTTP/2 support for Toxi.
 //!
-//! [`TlsConfig`] loads the certificate and decides what ALPN advertises;
-//! [`SecureServer`] in `server` does the listening.
+//! [`TlsConfig`] loads the certificate, decides what ALPN advertises and
+//! says whether a client certificate is wanted; [`SecureServer`] in
+//! `server` does the listening, and [`PeerIdentity`] is what a handler
+//! reads a verified client off.
 //!
 //! [`default_provider`] is the one place the rustls crypto provider is
 //! chosen, and code outside this crate that builds a rustls config by hand
@@ -10,6 +12,7 @@
 //! advertises.
 
 mod accept;
+mod identity;
 mod server;
 
 /// What an outbound TLS connection trusts, and what it presents.
@@ -18,18 +21,39 @@ mod client;
 
 #[cfg(any(feature = "client", feature = "grpc"))]
 pub use client::ClientTls;
+pub use identity::PeerIdentity;
 pub use server::SecureServer;
 
-use tokio_rustls::rustls::ServerConfig;
+use std::sync::Arc;
+use tokio_rustls::rustls::server::WebPkiClientVerifier;
+use tokio_rustls::rustls::{RootCertStore, ServerConfig};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::fs::File;
 use std::io::BufReader;
 use crate::error::{Error, Result};
 
+/// What the listener asks of a client certificate.
+///
+/// Built by [`TlsConfig::require_client_auth`] or
+/// [`TlsConfig::request_client_auth`].
+#[derive(Clone, Debug)]
+pub struct ClientAuth {
+    /// PEM file of the CA certificates a client chain is checked against.
+    /// Keep it to the issuers that should be able to reach this listener:
+    /// the public roots would let anyone with any certificate in.
+    pub ca_path: String,
+    /// Refuse the handshake when no certificate is presented. With this
+    /// off a client may skip one, and a handler that asks for a
+    /// [`PeerIdentity`] gets a 401 instead.
+    pub required: bool,
+}
+
 /// TLS configuration for HTTPS
 pub struct TlsConfig {
     pub cert_path: String,
     pub key_path: String,
+    /// Client certificate checking, off by default.
+    pub client_auth: Option<ClientAuth>,
 }
 
 impl TlsConfig {
@@ -38,8 +62,31 @@ impl TlsConfig {
         Self {
             cert_path: cert_path.into(),
             key_path: key_path.into(),
+            client_auth: None,
         }
     }
+
+    /// Require a client certificate, checked against the CA chain in
+    /// `ca_path`. A client with no certificate, or one this CA did not
+    /// sign, is refused at the handshake.
+    ///
+    /// The verified chain reaches a handler as [`PeerIdentity`].
+    pub fn require_client_auth(mut self, ca_path: impl Into<String>) -> Self {
+        self.client_auth = Some(ClientAuth { ca_path: ca_path.into(), required: true });
+        self
+    }
+
+    /// Ask for a client certificate but serve a client that has none.
+    ///
+    /// One that does present a certificate still has to have it signed by
+    /// `ca_path`, so this is "anonymous or known", not "anything goes".
+    /// A handler tells the two apart by whether [`PeerIdentity`]
+    /// extracts.
+    pub fn request_client_auth(mut self, ca_path: impl Into<String>) -> Self {
+        self.client_auth = Some(ClientAuth { ca_path: ca_path.into(), required: false });
+        self
+    }
+
     
     /// Load certificates and private key, advertising both HTTP/1.1 and HTTP/2 via ALPN.
     pub fn load_config(&self) -> Result<ServerConfig> {
@@ -69,10 +116,16 @@ impl TlsConfig {
         let certs = load_certs(&self.cert_path)?;
         let key = load_private_key(&self.key_path)?;
 
-        let mut config = ServerConfig::builder_with_provider(provider)
+        let builder = ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
-            .map_err(|e| Error::InternalServerError(e.to_string()))?
-            .with_no_client_auth()
+            .map_err(|e| Error::InternalServerError(e.to_string()))?;
+
+        let builder = match &self.client_auth {
+            None => builder.with_no_client_auth(),
+            Some(auth) => builder.with_client_cert_verifier(client_verifier(auth, provider)?),
+        };
+
+        let mut config = builder
             .with_single_cert(certs, key)
             .map_err(|e| Error::InternalServerError(e.to_string()))?;
 
@@ -110,6 +163,31 @@ pub fn default_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
 
     let _ = rustls::crypto::CryptoProvider::install_default((*provider).clone());
     provider
+}
+
+/// A verifier over the caller's trust root.
+fn client_verifier(
+    auth: &ClientAuth,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> {
+    let mut roots = RootCertStore::empty();
+    for cert in load_certs(&auth.ca_path)? {
+        roots.add(cert).map_err(|e| {
+            Error::InternalServerError(format!("client CA {}: {e}", auth.ca_path))
+        })?;
+    }
+    if roots.is_empty() {
+        return Err(Error::InternalServerError(format!(
+            "client CA {} holds no certificates",
+            auth.ca_path
+        )));
+    }
+
+    let builder = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+    let builder = if auth.required { builder } else { builder.allow_unauthenticated() };
+    builder
+        .build()
+        .map_err(|e| Error::InternalServerError(format!("client verifier: {e}")))
 }
 
 fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
