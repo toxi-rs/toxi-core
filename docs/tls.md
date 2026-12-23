@@ -21,6 +21,7 @@ where
     pub fn with_workers(self, count: usize) -> Self;
     pub fn with_body_limit(self, max_bytes: usize) -> Self;
     pub fn with_body_idle_timeout(self, idle: Duration) -> Self;
+    pub fn with_head_timeout(self, total: Duration) -> Self;
     pub fn with_cors(self, cors_config: CorsConfig) -> Self;
     pub fn max_connections(self, total: usize) -> Self;
     pub fn raise_file_limit(self, raise: bool) -> Self;
@@ -94,8 +95,8 @@ same way: one accept loop per core over SO_REUSEPORT with a current-thread
 runtime behind each, a 1024 backlog, `TCP_NODELAY` on every accepted
 socket, EMFILE survived with a 100 ms pause and a throttled log line, one
 shared connection semaphore sized to the whole process, and the same
-drain. Per connection it takes a 32 KiB read buffer cap, a 75 second head
-timeout, hyper upgrades, and HTTP/2 windows of 256 KiB per stream and 1 MiB
+drain. Per connection it takes a 32 KiB read buffer cap, the head timeout
+from `with_head_timeout`, 75 seconds by default, hyper upgrades, and HTTP/2 windows of 256 KiB per stream and 1 MiB
 per connection with a 30 second keepalive interval and a 20 second
 keepalive timeout.
 

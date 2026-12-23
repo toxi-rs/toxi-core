@@ -34,6 +34,7 @@ pub(crate) struct Serving<S> {
     pub max_body_size: usize,
     pub body_idle: std::time::Duration,
     pub write_idle: Option<std::time::Duration>,
+    pub head_timeout: std::time::Duration,
     pub permits: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
@@ -47,6 +48,7 @@ impl<S: Clone> Clone for Serving<S> {
             max_body_size: self.max_body_size,
             body_idle: self.body_idle,
             write_idle: self.write_idle,
+            head_timeout: self.head_timeout,
             permits: self.permits.clone(),
         }
     }
@@ -359,6 +361,7 @@ async fn serve_connection<S>(
                 serving.max_body_size,
                 serving.body_idle,
                 serving.write_idle,
+                serving.head_timeout,
                 serving.resolved_cors.as_ref(),
                 closing,
             )
@@ -419,6 +422,7 @@ async fn serve_with_hyper<S, I>(
 {
 
     let http_version = serving.http_version;
+    let head_timeout = serving.head_timeout;
     let service = BodyAdapter::new(serving.service)
         .with_cors(serving.cors)
         .with_body_limit(serving.max_body_size);
@@ -434,7 +438,7 @@ async fn serve_with_hyper<S, I>(
                 // Reaps connections idle past the header timeout, so keep-alive
                 // counts cannot accumulate without bound.
                 .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(75))
+                .header_read_timeout(head_timeout)
                 .serve_connection(io, hyper_service)
                 .with_upgrades();
             tokio::pin!(conn);
@@ -687,6 +691,7 @@ mod shutdown_tests {
             max_body_size: 1024 * 1024,
             body_idle: Duration::from_secs(5),
             write_idle: None,
+            head_timeout: Duration::from_secs(75),
             permits: None,
         }
     }

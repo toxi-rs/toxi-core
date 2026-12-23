@@ -22,6 +22,7 @@
 //!         .with_body_limit(2 * 1024 * 1024)
 //!         .with_body_idle_timeout(Duration::from_secs(15))
 //!         .with_write_idle_timeout(Duration::from_secs(30))
+//!         .with_head_timeout(Duration::from_secs(20))
 //!         .drain_delay(Duration::from_secs(5))
 //!         .shutdown_timeout(Duration::from_secs(45))
 //!         .listen("0.0.0.0:8080")
@@ -36,6 +37,7 @@
 //! | [`with_body_limit`](Server::with_body_limit) | 10 MB |
 //! | [`with_body_idle_timeout`](Server::with_body_idle_timeout) | 30 seconds |
 //! | [`with_write_idle_timeout`](Server::with_write_idle_timeout) | unset |
+//! | [`with_head_timeout`](Server::with_head_timeout) | 75 seconds |
 //! | [`reuse_port`](Server::reuse_port) | on |
 //! | [`raise_file_limit`](Server::raise_file_limit) | on |
 //! | [`drain_delay`](Server::drain_delay) | zero |
@@ -69,6 +71,12 @@ use tower_service::Service;
 /// Matches Kubernetes' default terminationGracePeriodSeconds, so the pod is
 /// not killed partway through the drain it was asked to do.
 pub const DEFAULT_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a request head has to arrive, in total, by default.
+///
+/// Generous on purpose: a 64 KiB head, the most this codec will take, needs
+/// about 7 kbit/s sustained to make it, which a bad mobile link clears.
+pub const DEFAULT_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
 
 /// HTTP protocol version for the server.
 #[derive(Debug, Clone, Copy, Default)]
@@ -124,6 +132,7 @@ pub struct Server<S> {
     max_body_size: usize,
     body_idle: std::time::Duration,
     write_idle: Option<std::time::Duration>,
+    head_timeout: std::time::Duration,
     raise_file_limit: bool,
     workers: Option<usize>,
     max_connections: Option<usize>,
@@ -152,6 +161,7 @@ where
             max_body_size: 10 * 1024 * 1024, // 10 MB
             body_idle: std::time::Duration::from_secs(30),
             write_idle: None,
+            head_timeout: DEFAULT_HEAD_TIMEOUT,
             raise_file_limit: true,
             workers: None,
             reuse_port: true,
@@ -244,6 +254,29 @@ where
     /// Applies to the built-in HTTP/1.1 path.
     pub fn with_write_idle_timeout(mut self, idle: std::time::Duration) -> Self {
         self.write_idle = Some(idle.max(std::time::Duration::from_millis(1)));
+        self
+    }
+
+    /// How long a client has, in total, to deliver a request head. Default
+    /// is 75 seconds.
+    ///
+    /// This is the slowloris bound. It is a total, not an idle window: the
+    /// clock starts at the first byte of a head and is not reset by the
+    /// next one, so a client dribbling a byte at a time is cut off here
+    /// rather than holding a connection for as long as the 64 KiB head
+    /// budget lasts. A connection sitting idle between keep-alive requests
+    /// is not on the clock until it starts a head.
+    ///
+    /// A head that runs out of time gets a 408 and the connection is
+    /// closed. One that simply goes quiet is dropped without an answer,
+    /// after the same 75 seconds of silence.
+    ///
+    /// 75 seconds is what the hyper paths use for `header_read_timeout`,
+    /// so every listener in the crate bounds a head the same way. Worth
+    /// lowering in front of a load balancer that has already taken the
+    /// slow clients.
+    pub fn with_head_timeout(mut self, total: std::time::Duration) -> Self {
+        self.head_timeout = total.max(std::time::Duration::from_millis(1));
         self
     }
 
@@ -407,6 +440,7 @@ where
             max_body_size: self.max_body_size,
             body_idle: self.body_idle,
             write_idle: self.write_idle,
+            head_timeout: self.head_timeout,
             permits: Some(std::sync::Arc::new(tokio::sync::Semaphore::new(cap))),
         };
 
@@ -488,6 +522,7 @@ where
             .with_http_version(HttpVersion::Auto)
             .with_body_limit(self.max_body_size)
             .with_body_idle_timeout(self.body_idle)
+            .with_head_timeout(self.head_timeout)
             .raise_file_limit(self.raise_file_limit)
             .reuse_port(self.reuse_port)
             .drain_delay(self.drain_delay)

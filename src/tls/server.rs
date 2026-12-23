@@ -32,6 +32,7 @@ pub struct SecureServer<S> {
     workers: Option<usize>,
     max_body_size: usize,
     body_idle: Duration,
+    head_timeout: Duration,
     cors: Option<CorsConfig>,
     max_connections: Option<usize>,
     reuse_port: bool,
@@ -57,6 +58,7 @@ where
             workers: None,
             max_body_size: 10 * 1024 * 1024,
             body_idle: Duration::from_secs(30),
+            head_timeout: crate::server::DEFAULT_HEAD_TIMEOUT,
             cors: None,
             max_connections: None,
             raise_file_limit: true,
@@ -127,6 +129,17 @@ where
     /// never cut off, however long it takes.
     pub fn with_body_idle_timeout(mut self, idle: Duration) -> Self {
         self.body_idle = idle.max(Duration::from_millis(1));
+        self
+    }
+
+    /// How long a client has, in total, to deliver a request head.
+    /// Default is 75 seconds.
+    ///
+    /// A total, not an idle window, so a client dribbling a byte at a time
+    /// is cut off rather than held. The clock runs from the first byte of
+    /// a head, so an idle keep-alive connection is not on it.
+    pub fn with_head_timeout(mut self, total: Duration) -> Self {
+        self.head_timeout = total.max(Duration::from_millis(1));
         self
     }
 
@@ -226,6 +239,7 @@ where
             cors: self.cors.clone(),
             max_body_size: self.max_body_size,
             body_idle: self.body_idle,
+            head_timeout: self.head_timeout,
             permits: Some(Arc::new(tokio::sync::Semaphore::new(cap))),
         };
         let reuse_port = self.reuse_port && accept::reuseport_supported();
@@ -316,6 +330,7 @@ where
             .with_http_version(self.http_version)
             .with_body_limit(self.max_body_size)
             .with_body_idle_timeout(self.body_idle)
+            .with_head_timeout(self.head_timeout)
             .reuse_port(self.reuse_port)
             .drain_delay(self.drain_delay)
             .shutdown_timeout(self.shutdown_grace);

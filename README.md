@@ -208,7 +208,9 @@ waits for the last one. `drain_delay` keeps accepting for a while first, for
 a load balancer that has not yet routed away. `shutdown_timeout` is 30
 seconds.
 
-A request head gets 75 seconds, which is what closes a slowloris. A request
+A request head gets 75 seconds in total, `with_head_timeout`, which is what
+closes a slowloris: the clock starts at the first byte and a dribbled byte
+does not reset it, and a head that runs out of time gets a 408. A request
 body gets 30 seconds between bytes rather than in total.
 `with_write_idle_timeout` bounds time blocked writing, which is the one to
 set on anything that streams.

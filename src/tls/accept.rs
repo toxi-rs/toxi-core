@@ -29,6 +29,7 @@ pub(super) struct Secured<S> {
     pub(super) cors: Option<CorsConfig>,
     pub(super) max_body_size: usize,
     pub(super) body_idle: Duration,
+    pub(super) head_timeout: Duration,
     pub(super) permits: Option<Arc<tokio::sync::Semaphore>>,
 }
 
@@ -41,6 +42,7 @@ impl<S: Clone> Clone for Secured<S> {
             cors: self.cors.clone(),
             max_body_size: self.max_body_size,
             body_idle: self.body_idle,
+            head_timeout: self.head_timeout,
             permits: self.permits.clone(),
         }
     }
@@ -188,6 +190,7 @@ async fn serve_tls_connection<S>(
         .map(|chain| crate::tls::PeerIdentity::new(chain.to_vec()));
 
     let io = TokioIo::new(tls_stream);
+    let head_timeout = secured.head_timeout;
     let service = BodyAdapter::new(secured.service)
         .with_cors(secured.cors)
         .with_body_limit(secured.max_body_size)
@@ -200,7 +203,7 @@ async fn serve_tls_connection<S>(
             let conn = http1::Builder::new()
                 .max_buf_size(32 * 1024)
                 .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(75))
+                .header_read_timeout(head_timeout)
                 .serve_connection(io, hyper_service)
                 .with_upgrades();
             tokio::pin!(conn);

@@ -21,6 +21,7 @@ where
 | `with_body_limit(usize)` | 10 MB | request body ceiling |
 | `with_body_idle_timeout(Duration)` | 30 s | between body bytes |
 | `with_write_idle_timeout(Duration)` | unset | blocked on the socket writing |
+| `with_head_timeout(Duration)` | 75 s | total time to deliver a request head |
 | `reuse_port(bool)` | `true` | SO_REUSEPORT on the listener |
 | `raise_file_limit(bool)` | `true` | raise `RLIMIT_NOFILE` at startup |
 | `drain_delay(Duration)` | zero | keep accepting after the signal |
@@ -52,6 +53,7 @@ async fn main() -> Result<()> {
         .with_body_limit(2 * 1024 * 1024)
         .with_body_idle_timeout(Duration::from_secs(15))
         .with_write_idle_timeout(Duration::from_secs(30))
+        .with_head_timeout(Duration::from_secs(20))
         .drain_delay(Duration::from_secs(5))
         .shutdown_timeout(Duration::from_secs(45))
         .listen("0.0.0.0:8080")
@@ -188,16 +190,32 @@ a clone of a receiver that has already observed it.
 
 | Window | Length | Applies to |
 | --- | --- | --- |
-| request head | 75 seconds | every path |
+| request head, in total | `with_head_timeout`, 75 s | every path |
+| request head, between reads | 75 seconds, fixed | HTTP/1.1 codec |
 | request body idle | `with_body_idle_timeout`, 30 s | HTTP/1.1 codec, and the hyper paths through the `BodyIdle` extension |
 | response write blocked | `with_write_idle_timeout`, unset | HTTP/1.1 codec |
-| writing a 400 or 413 | 10 seconds, fixed | HTTP/1.1 codec |
+| writing a 400, 408 or 413 | 10 seconds, fixed | HTTP/1.1 codec |
 
-The head timeout is what closes a slowloris: without it one byte holds a
-socket and a task for the life of the process. On the hyper paths it is
-hyper's `header_read_timeout`, which also reaps keep-alive connections that
-have gone idle, so connection counts cannot accumulate without bound across
-load generations.
+The head timeout is what closes a slowloris, and it is a total rather than
+a window between reads: the clock starts at the first byte of a head and
+the next byte does not reset it, so a client dribbling a byte at a time is
+cut off at the deadline instead of holding a socket and a task until the
+64 KiB head budget runs out. The HTTP/1.1 codec keeps a 75 second window
+between reads beside it, which is what ends a head that goes quiet partway
+and what reaps an idle keep-alive connection, so connection counts cannot
+accumulate without bound across load generations.
+
+A head that runs out of time is answered with a 408 and the connection is
+closed. One that went quiet is dropped without a word, since it is either
+broken or not making a request.
+
+On the hyper paths, cleartext and TLS, the same setting is hyper's
+`header_read_timeout`, which is a total too. Its clock starts where hyper
+begins waiting for a head rather than at the first byte of one, so there it
+covers the idle wait between keep-alive requests as well, and hyper closes
+without answering. Lowering this much below the default is worth doing in
+front of a load balancer that has already absorbed the slow clients, and
+on those paths it shortens how long an idle keep-alive connection is kept.
 
 The body timeout is between bytes, not in total, so an upload that keeps
 arriving is never cut off however long it takes.

@@ -126,30 +126,68 @@ async fn a_body_that_keeps_arriving_slowly_is_served() {
     assert_eq!(got.body_text(), "abcdefgh");
 }
 
-/// Slowloris on the request head. The head has an inter-read idle window of
-/// 75 seconds and no total deadline, so a client dribbling a byte at a time
-/// holds a connection for as long as it likes, bounded only by the 64 KiB
-/// head budget. This test records that, it does not assert a fix.
+/// Slowloris on the request head. One byte every 50 ms never leaves a gap
+/// the 75 second inter-read window could catch, so only the total deadline
+/// ends this. The dribble stops short of the deadline so the 408 is not lost
+/// to a reset from our own unread bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "documents the missing total head deadline; run with --ignored"]
-async fn a_dribbling_head_holds_a_connection_open() {
-    let addr = serve().await;
+async fn a_dribbling_head_is_cut_off_at_the_deadline() {
+    let deadline = Duration::from_millis(600);
+    let addr = serve_with(|s| s.with_head_timeout(deadline)).await;
     let mut conn = Conn::open(addr).await;
     conn.send(b"GET /hello HTTP/1.1\r\n").await;
     let start = std::time::Instant::now();
-    for i in 0..60 {
-        conn.send(format!("X-P{i}").as_bytes()).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    while start.elapsed() < deadline.mul_f32(0.8) {
+        conn.send(b"X").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let got = conn.read_one(deadline * 3).await.expect("an answer to a dribbling head");
     let held = start.elapsed();
+    assert_eq!(got.status, 408, "a dribbling head got {}", got.status);
+    assert!(held < deadline * 3, "a dribbling head was held for {held:?}");
     assert!(
-        held >= Duration::from_secs(10),
-        "connection closed after {held:?}"
+        conn.closed_within(Duration::from_secs(3)).await,
+        "a dribbling head kept its connection after the 408"
     );
-    assert!(
-        !conn.closed,
-        "server closed a dribbling head after {held:?}, which would be the fix"
-    );
+}
+
+/// The false positive guard on the deadline. A real client on a bad link
+/// sending a large header block is slow, not hostile, and has to be served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_head_arriving_slowly_is_served() {
+    let addr = serve_with(|s| s.with_head_timeout(Duration::from_secs(3))).await;
+    let mut conn = Conn::open(addr).await;
+    conn.send(b"GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n")
+        .await;
+    // 32 KiB of cookies and forwarding headers, a KiB at a time, 50 ms apart.
+    let line = format!("X-Pad: {}\r\n", "a".repeat(1000));
+    for _ in 0..32 {
+        conn.send(line.as_bytes()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    conn.send(b"\r\n").await;
+    let got = conn
+        .read_one(Duration::from_secs(5))
+        .await
+        .expect("a slow but legitimate head");
+    assert_eq!(got.status, 200);
+}
+
+/// The deadline is for delivering a head, so a keep-alive connection
+/// waiting between requests must not be on its clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_keep_alive_connection_outlives_the_head_deadline() {
+    let addr = serve_with(|s| s.with_head_timeout(Duration::from_millis(300))).await;
+    let mut conn = Conn::open(addr).await;
+    conn.send(b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    conn.read_one(Duration::from_secs(3)).await.expect("first response");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    conn.send(b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let got = conn
+        .read_one(Duration::from_secs(3))
+        .await
+        .expect("a second request on an idle keep-alive connection");
+    assert_eq!(got.status, 200);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -55,8 +55,8 @@ const MAX_HEAD: usize = 64 * 1024;
 /// its own 400 is not worth a held connection.
 const REFUSAL_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Time allowed to deliver a request head. Slowloris otherwise.
-const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(75);
+/// Time allowed between reads while a request head arrives.
+const HEAD_IDLE: std::time::Duration = std::time::Duration::from_secs(75);
 
 /// What the connection loop decided to do with a connection.
 pub(crate) use rewind::Rewind;
@@ -81,6 +81,7 @@ pub(crate) async fn serve<S>(
     max_body: usize,
     body_idle: std::time::Duration,
     write_idle: Option<std::time::Duration>,
+    head_timeout: std::time::Duration,
     cors: Option<&std::sync::Arc<crate::server::adapter::ResolvedCors>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Outcome, std::io::Error>
@@ -98,6 +99,9 @@ where
     let mut small_runs: u8 = 0;
 
     loop {
+        // Clock for the whole head, armed by its first byte below.
+        let mut head_began: Option<tokio::time::Instant> = None;
+
         // Fill until we have a whole head, or the peer stops talking.
         let parsed = loop {
             // Look for the HTTP/2 preface before parsing, not after. httparse
@@ -130,17 +134,33 @@ where
 
             let before = read.len();
             let idle = read.is_empty();
-            let read_more =
-                tokio::time::timeout(HEAD_TIMEOUT, tokio::io::AsyncReadExt::read_buf(socket, &mut read));
+            // An idle keep-alive connection is not yet delivering a head, so
+            // the total deadline starts at the first byte rather than here.
+            // Bytes left over from a pipelined request count as that byte.
+            if head_began.is_none() && !idle {
+                head_began = Some(tokio::time::Instant::now());
+            }
+            let left = head_began
+                .map(|began| head_timeout.saturating_sub(began.elapsed()))
+                .unwrap_or(HEAD_IDLE);
+            let read_more = tokio::time::timeout(
+                left.min(HEAD_IDLE),
+                tokio::io::AsyncReadExt::read_buf(socket, &mut read),
+            );
             let outcome = tokio::select! {
                 outcome = read_more => outcome,
                 _ = shutdown.changed(), if idle => return Ok(Outcome::Done),
             };
             match outcome {
-                // Nothing further is coming within the window. Drop it
-                // quietly: a peer that is this slow is either broken or not
-                // trying to make a request.
-                Err(_elapsed) => return Ok(Outcome::Done),
+                // A head that ran out of time gets told so; a peer that went
+                // quiet without finishing one is dropped without a word,
+                // since it is either broken or not making a request at all.
+                Err(_elapsed) => {
+                    if head_began.is_some_and(|began| began.elapsed() >= head_timeout) {
+                        let _ = timed_out(socket, &mut write).await;
+                    }
+                    return Ok(Outcome::Done);
+                }
                 Ok(Ok(0)) if read.len() == before => return Ok(Outcome::Done),
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => return Err(e),
@@ -327,6 +347,21 @@ where
         StatusCode::BAD_REQUEST,
         &headers,
         refused.reason().as_bytes(),
+        io::Wire { keep_alive: false, head_only: false, chunked: false, idle: Some(REFUSAL_WRITE_TIMEOUT) },
+    )
+    .await
+}
+
+async fn timed_out<S>(socket: &mut S, write: &mut BytesMut) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    io::write_response(
+        socket,
+        write,
+        StatusCode::REQUEST_TIMEOUT,
+        &HeaderMap::new(),
+        b"request head timed out",
         io::Wire { keep_alive: false, head_only: false, chunked: false, idle: Some(REFUSAL_WRITE_TIMEOUT) },
     )
     .await
