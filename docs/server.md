@@ -29,7 +29,7 @@ where
 | `with_cors(CorsConfig)` | none | applied to every response, errors too |
 | `listen(impl ListenAddr)` | | binds and serves |
 | `run()` | | the same, address from config |
-| `listen_h3(addr, cert_pem, key_pem)` | | behind `http3` |
+| `listen_h3(addr, cert_pem, key_pem)` | | behind `http3`, deprecated |
 
 `bind` stores whatever the address resolved to, errors included, and
 reports the failure from `run` rather than at the call, so the builder
@@ -302,10 +302,43 @@ impl<S> Server<S> {
 }
 ```
 
-`listen_h3` is the only name; there is no `listen_http3`. It takes PEM
-**text** rather than paths, and the key has to be **PKCS#8**: the h3 path
-reads `pkcs8_private_keys` only, where `TlsConfig` on the TCP side also
-takes PKCS#1 and SEC1.
+`listen_h3` is deprecated. Run the two listeners yourself, which is all it
+does now and gives you the settings its four arguments cannot reach:
+
+```rust,ignore
+use toxi_core::server::{http3_server::create_tls_config, Http3Server};
+use toxi_core::tls::{SecureServer, TlsConfig};
+use toxi_core::HttpVersion;
+
+let addr = "0.0.0.0:443".parse().unwrap();
+let h3 = Http3Server::new(router.clone())
+    .with_body_limit(2 * 1024 * 1024)
+    .listen(addr, create_tls_config(cert_pem, key_pem)?);
+let tcp = SecureServer::new(router)
+    .with_tls(TlsConfig::new("cert.pem", "key.pem"))
+    .with_http_version(HttpVersion::Auto)
+    .with_body_limit(2 * 1024 * 1024)
+    .listen(addr);
+
+tokio::select! {
+    outcome = tcp => outcome,
+    outcome = h3 => outcome,
+}
+```
+
+TCP and UDP on one port is two sockets, so the two halves do not collide.
+
+Until it goes, `listen_h3` is that shape written out: the TCP half is a
+`SecureServer` built from the certificate it was handed and carrying this
+builder's CORS, body limit, body idle window, worker count, connection
+cap, `reuse_port`, `raise_file_limit`, drain delay and shutdown grace, and
+the UDP half is an `Http3Server` on the same address. Either half
+returning ends both, so a bind failure on either one comes back from
+`listen_h3`.
+
+It takes PEM **text** rather than paths, and the key has to be **PKCS#8**:
+the h3 path reads `pkcs8_private_keys` only, where `TlsConfig` on the TCP
+side also takes PKCS#1 and SEC1.
 
 `Http3Server::listen` forces the `h3` ALPN itself rather than trusting the
 caller, replacing the whole list when `h3` is not already in it, because a
@@ -335,14 +368,8 @@ What to know before reaching for it:
 - A body over the limit gets a 413 with an empty body, rather than the
   JSON `error_body` the TCP paths send.
 - There is no h3spec compliance coverage.
-- The HTTP/1.1 listener that `listen_h3` runs beside the QUIC one serves
-  **cleartext** on the TCP side of the same address, and it is a plain
-  `TcpListener` with none of the tuning the real cleartext path has: no
-  SO_REUSEPORT, the OS default backlog, no read buffer cap, no head
-  timeout and so no slowloris protection, no connection cap, no body
-  limit, no idle timeouts and no graceful shutdown. A bind failure there
-  is logged rather than returned. Put a real `Server` or `SecureServer` on
-  the TCP side instead and use `Http3Server::listen` for the UDP side.
-- `listen_h3` gives no way to set the body limit, so it is always the
-  10 MB default. `Http3Server::with_body_limit` is reachable only from the
-  standalone form.
+- `listen_h3` is deprecated in favour of writing the two listeners out,
+  because its four arguments reach none of the per-half settings. Its TCP
+  side serves **TLS** from the certificate it was given, negotiating h2 or
+  HTTP/1.1 over ALPN, so a client that was speaking cleartext to that port
+  has to move to `https://`.

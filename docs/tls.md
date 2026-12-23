@@ -16,6 +16,7 @@ where
 {
     pub fn new(service: S) -> Self;
     pub fn with_tls(self, tls_config: TlsConfig) -> Self;
+    pub fn with_rustls_config(self, config: rustls::ServerConfig) -> Self;
     pub fn with_http_version(self, version: HttpVersion) -> Self;
     pub fn with_workers(self, count: usize) -> Self;
     pub fn with_body_limit(self, max_bytes: usize) -> Self;
@@ -54,6 +55,13 @@ async fn main() -> Result<()> {
 `listen` takes a `SocketAddr` rather than `impl ListenAddr`, so a bare port
 or a string has to be parsed first. That is the one place the TLS listener
 differs from `Server::listen` at the call site.
+
+`with_rustls_config` is the escape hatch for anything `TlsConfig` does not
+express: a client certificate verifier, SNI resolving to more than one
+certificate, a pinned cipher list. It and `with_tls` replace each other
+rather than combining, and the last one called wins. ALPN on an injected
+config is left alone when it names protocols and filled in from
+`with_http_version` when it is empty.
 
 It is the only entry point. `SecureServer` with no `with_tls` call does not
 fail: it falls through to serving cleartext on the same address and logs

@@ -95,8 +95,8 @@ responses are buffered rather than streamed; there is no h3spec coverage;
 and there is no 0-RTT or datagram support, with quinn's transport
 parameters left at their defaults.
 
-[docs/server.md](server.md) has the whole list and the shape to use
-instead of `Server::listen_h3` for the TCP side.
+[docs/server.md](server.md) has the whole list, and the two-listener shape
+to write out instead of the deprecated `Server::listen_h3`.
 
 ## tls-ring and tls-aws-lc
 

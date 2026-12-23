@@ -27,6 +27,7 @@ use crate::types::{ToxiRequest, ToxiResponse};
 pub struct SecureServer<S> {
     service: S,
     tls_config: Option<TlsConfig>,
+    rustls_config: Option<Box<rustls::ServerConfig>>,
     http_version: HttpVersion,
     workers: Option<usize>,
     max_body_size: usize,
@@ -51,6 +52,7 @@ where
         Self {
             service,
             tls_config: None,
+            rustls_config: None,
             http_version: HttpVersion::Auto,
             workers: None,
             max_body_size: 10 * 1024 * 1024,
@@ -67,6 +69,26 @@ where
     /// Enable HTTPS with TLS certificates
     pub fn with_tls(mut self, tls_config: TlsConfig) -> Self {
         self.tls_config = Some(tls_config);
+        self.rustls_config = None;
+        self
+    }
+
+    /// Enable HTTPS from a `rustls::ServerConfig` the caller built.
+    ///
+    /// The escape hatch for anything [`TlsConfig`] does not express: a
+    /// client certificate verifier, SNI resolving to more than one
+    /// certificate, a pinned cipher list. It replaces a [`with_tls`] call
+    /// rather than adding to one.
+    ///
+    /// ALPN is left alone when the config already names protocols, and
+    /// filled in from [`with_http_version`] when it does not, so an
+    /// injected config does not have to repeat the version choice.
+    ///
+    /// [`with_tls`]: Self::with_tls
+    /// [`with_http_version`]: Self::with_http_version
+    pub fn with_rustls_config(mut self, config: rustls::ServerConfig) -> Self {
+        self.rustls_config = Some(Box::new(config));
+        self.tls_config = None;
         self
     }
 
@@ -156,7 +178,7 @@ where
     /// Handles SIGTERM and Ctrl-C: the listener closes at once, live
     /// connections are told to finish and stop, and whatever is still
     /// running at the deadline is dropped.
-    pub async fn listen(self, addr: SocketAddr) -> Result<()> {
+    pub async fn listen(mut self, addr: SocketAddr) -> Result<()> {
         let (alpn, version_str): (&[&[u8]], &str) = match self.http_version {
             HttpVersion::Http1 => (&[b"http/1.1"], "HTTP/1.1"),
             HttpVersion::Http2 => (&[b"h2"], "HTTP/2"),
@@ -166,10 +188,17 @@ where
         // Without a certificate there is no handshake to do, so hand the
         // whole thing to the cleartext server, which carries the same
         // settings and the HTTP/1.1 codec as well.
-        let Some(tls_config) = &self.tls_config else {
-            return self.cleartext(addr, version_str).await;
+        let server_config = match (self.tls_config.take(), self.rustls_config.take()) {
+            (Some(tls_config), _) => tls_config.load_config_for_protocols(alpn)?,
+            (None, Some(mut ready)) => {
+                if ready.alpn_protocols.is_empty() {
+                    ready.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+                }
+                *ready
+            }
+            (None, None) => return self.cleartext(addr, version_str).await,
         };
-        let acceptor = TlsAcceptor::from(Arc::new(tls_config.load_config_for_protocols(alpn)?));
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
         let count = self
             .workers

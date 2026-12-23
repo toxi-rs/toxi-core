@@ -103,16 +103,6 @@ pub mod http3_server;
 #[cfg(feature = "http3")]
 pub use http3_server::Http3Server;
 
-// the http3 listener below runs its own HTTP/1.1 half, so it needs these
-#[cfg(feature = "http3")]
-use std::error::Error as StdError;
-#[cfg(feature = "http3")]
-use hyper::server::conn::http1;
-#[cfg(feature = "http3")]
-use hyper_util::rt::TokioIo;
-#[cfg(feature = "http3")]
-use hyper_util::service::TowerToHyperService;
-
 pub(crate) mod accept;
 #[cfg(feature = "h1")]
 mod h1;
@@ -434,8 +424,51 @@ where
         accept::accept_loop(listener, serving, shutdown, grace, drain_delay, true).await
     }
 
-    /// Listen with both HTTP/1.1 and HTTP/3 support
+    /// Serve HTTP/1.1 and HTTP/2 over TCP and HTTP/3 over UDP, on one
+    /// address, from one certificate.
+    ///
+    /// Deprecated. Run the two listeners yourself: the TCP half is a
+    /// [`SecureServer`](crate::tls::SecureServer), which has settings this
+    /// signature cannot reach, and the UDP half is
+    /// [`Http3Server::listen`].
+    ///
+    /// ```rust,ignore
+    /// use toxi_core::server::{http3_server::create_tls_config, Http3Server};
+    /// use toxi_core::tls::{SecureServer, TlsConfig};
+    /// use toxi_core::HttpVersion;
+    ///
+    /// let addr = "0.0.0.0:443".parse().unwrap();
+    /// let h3 = Http3Server::new(router.clone())
+    ///     .with_body_limit(2 * 1024 * 1024)
+    ///     .listen(addr, create_tls_config(cert_pem, key_pem)?);
+    /// let tcp = SecureServer::new(router)
+    ///     .with_tls(TlsConfig::new("cert.pem", "key.pem"))
+    ///     .with_http_version(HttpVersion::Auto)
+    ///     .with_body_limit(2 * 1024 * 1024)
+    ///     .listen(addr);
+    ///
+    /// tokio::select! {
+    ///     outcome = tcp => outcome,
+    ///     outcome = h3 => outcome,
+    /// }
+    /// ```
+    ///
+    /// What this does until it goes: the TCP half is a `SecureServer`
+    /// carrying this builder's CORS, body limit, idle window, worker
+    /// count, connection cap, SO_REUSEPORT setting, drain delay and
+    /// shutdown grace, negotiating h2 or HTTP/1.1 over ALPN against the
+    /// certificate given here. The UDP half is an `Http3Server` on the
+    /// same address. Either half returning ends both, so a bind failure on
+    /// either one is returned from here.
+    ///
+    /// `cert_pem` and `key_pem` are PEM text, not paths, and the key has
+    /// to be PKCS#8.
     #[cfg(feature = "http3")]
+    #[deprecated(
+        since = "4.0.0",
+        note = "run SecureServer::listen on TCP beside Http3Server::listen on UDP; \
+                see the example on this method"
+    )]
     pub async fn listen_h3(
         self,
         addr: impl ListenAddr,
@@ -443,102 +476,42 @@ where
         key_pem: &str,
     ) -> Result<()> {
         let addr = addr.listen_addr()?;
-        use rustls::ServerConfig;  
-        use rustls_pemfile::{certs, pkcs8_private_keys};
-        use std::io::Cursor;
-        
-        let cors_config = self.cors_config.clone();
-        
-        // Setup HTTP/1.1 server in background
-        let http1_addr = addr;
-        let http1_service = self.service.clone();
-        let http1_cors = cors_config.clone();
-        
-        tokio::spawn(async move {
-            // Both of these used to unwrap. A port already taken panicked a
-            // worker thread instead of reporting anything, and an accept()
-            // error did the same from inside the loop, which is reachable
-            // with EMFILE: the hole every other accept loop had fixed.
-            let listener = match tokio::net::TcpListener::bind(http1_addr).await {
-                Ok(listener) => listener,
-                Err(e) => {
-                    log::error!("HTTP/1.1 half of the HTTP/3 listener could not bind {http1_addr}: {e}");
-                    return;
-                }
-            };
-            log::info!("HTTP/1.1 server listening on http://{}", http1_addr);
 
-            loop {
-                let (stream, _) = match listener.accept().await {
-                    Ok(accepted) => accepted,
-                    Err(e) => {
-                        let out_of_descriptors = matches!(
-                            e.raw_os_error(),
-                            Some(code) if code == 24 || code == 23
-                        );
-                        if out_of_descriptors {
-                            accept::report_out_of_descriptors(&e);
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        } else {
-                            log::debug!("accept failed: {e}");
-                        }
-                        continue;
-                    }
-                };
-                let io = TokioIo::new(stream);
-                let service = http1_service.clone();
-                let cors = http1_cors.clone();
-                
-                tokio::task::spawn(async move {
-                    let service = BodyAdapter::new(service).with_cors(cors);
-                    let hyper_service = TowerToHyperService::new(service);
-                    
-                    if let Err(err) = http1::Builder::new()
-                        .serve_connection(io, hyper_service)
-                        .with_upgrades()
-                        .await
-                    {
-                        // Only log server errors, not client errors
-                        if let Some(service_err) = err.source().and_then(|e: &(dyn StdError + 'static)| e.downcast_ref::<Error>()) {
-                            if service_err.is_server_error() {
-                                log::error!("HTTP/1.1 server error: {}", service_err);
-                            }
-                        } else {
-                            let err_msg = err.to_string();
-                            if !err_msg.contains("NotFound") && !err_msg.contains("connection closed") {
-                                log::warn!("HTTP/1.1 connection error: {}", err);
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        
-        // Setup HTTP/3 server
-        let cert_chain = certs(&mut Cursor::new(cert_pem))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
-        
-        let mut keys = pkcs8_private_keys(&mut Cursor::new(key_pem))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        
-        if keys.is_empty() {
-            return Err(crate::error::Error::InternalServerError("No private keys found".to_string()));
+        // Two configs off one certificate: ALPN differs, and h3 over a
+        // config advertising h2 is refused by every client.
+        let h3_tls = http3_server::create_tls_config(cert_pem, key_pem)?;
+        let mut tcp_tls = http3_server::create_tls_config(cert_pem, key_pem)?;
+        tcp_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+        let mut tcp = crate::tls::SecureServer::new(self.service.clone())
+            .with_rustls_config(tcp_tls)
+            .with_http_version(HttpVersion::Auto)
+            .with_body_limit(self.max_body_size)
+            .with_body_idle_timeout(self.body_idle)
+            .raise_file_limit(self.raise_file_limit)
+            .reuse_port(self.reuse_port)
+            .drain_delay(self.drain_delay)
+            .shutdown_timeout(self.shutdown_grace);
+        if let Some(cors) = self.cors_config {
+            tcp = tcp.with_cors(cors);
         }
-        
-        // Named, not inferred. rustls infers from its own crate features,
-        // which say nothing about which provider this crate chose.
-        let tls_config = ServerConfig::builder_with_provider(crate::tls::default_provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?
-            .with_no_client_auth()
-            .with_single_cert(cert_chain, rustls::pki_types::PrivateKeyDer::Pkcs8(keys.remove(0)))
-            .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
-        
-        let http3_server = Http3Server::new(self.service);
-        http3_server.listen(addr, tls_config).await?;
-        
-        Ok(())
+        if let Some(workers) = self.workers {
+            tcp = tcp.with_workers(workers);
+        }
+        if let Some(cap) = self.max_connections {
+            tcp = tcp.max_connections(cap);
+        }
+
+        let udp = Http3Server::new(self.service)
+            .with_body_limit(self.max_body_size)
+            .listen(addr, h3_tls);
+
+        // Whichever stops first stops the pair. A half that failed to bind
+        // is the usual reason, and that error is this function's answer.
+        tokio::select! {
+            outcome = tcp.listen(addr) => outcome,
+            outcome = udp => outcome,
+        }
     }
 }
 
