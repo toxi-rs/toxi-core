@@ -19,8 +19,9 @@ use crate::types::ToxiRequest;
 /// Put in the request extensions by the TLS listener, so a handler takes
 /// it as an argument:
 ///
-/// ```rust,ignore
+/// ```rust
 /// use toxi_core::tls::PeerIdentity;
+/// use toxi_core::{Response, Result};
 ///
 /// async fn whoami(peer: PeerIdentity) -> Result<Response> {
 ///     Ok(Response::text(peer.common_name().unwrap_or_default()))

@@ -134,8 +134,13 @@ features" for any config built without naming one.
 So the crate never lets it infer. `tls::default_provider()` is the one place
 the choice is made:
 
-```rust,ignore
-pub fn default_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider>
+```rust
+use std::sync::Arc;
+use rustls::crypto::CryptoProvider;
+use toxi_core::tls::default_provider;
+
+let provider: Arc<CryptoProvider> = default_provider();
+assert!(!provider.cipher_suites.is_empty());
 ```
 
 It returns aws-lc-rs when `tls-aws-lc` is on and ring otherwise, installs it
@@ -148,13 +153,21 @@ rustls config by hand rather than through `TlsConfig`, which means every
 `ServerConfig::builder()` or `ClientConfig::builder()` written outside this
 crate. Either start from the provider:
 
-```rust,ignore
+```rust,no_run
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use toxi_core::tls::default_provider;
 
+# fn example(
+#     certs: Vec<CertificateDer<'static>>,
+#     key: PrivateKeyDer<'static>,
+# ) -> Result<(), Box<dyn std::error::Error>> {
 let config = rustls::ServerConfig::builder_with_provider(default_provider())
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
     .with_single_cert(certs, key)?;
+# let _ = config;
+# Ok(())
+# }
 ```
 
 or call `default_provider()` once at startup and let the install it performs

@@ -1,5 +1,9 @@
 # Errors
 
+Blocks that list signatures below are listings rather than examples: they
+are marked `ignore` so the build does not try to compile a declaration out
+of context. Everything else on this page is compiled by `cargo test`.
+
 ## What a handler may return
 
 | Return type | Meaning |

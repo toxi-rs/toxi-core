@@ -1,5 +1,9 @@
 # Multipart uploads
 
+Blocks that list signatures below are listings rather than examples: they
+are marked `ignore` so the build does not try to compile a declaration out
+of context. Everything else on this page is compiled by `cargo test`.
+
 Behind the `multipart` feature, built on `multer`. Fields arrive one at a
 time and a field's bytes arrive in chunks, so an upload is never held whole
 unless the handler asks for it.
@@ -35,7 +39,7 @@ pub fn safe_file_name(raw: &str) -> Option<String>;
 `bytes`, `text`, `save_in` and `save_to` each consume the field. `chunk`
 borrows it mutably and can be called until it returns `None`.
 
-```rust,ignore
+```rust
 use toxi_core::multipart::Multipart;
 use toxi_core::{Response, Result};
 
@@ -56,12 +60,19 @@ async fn upload(mut form: Multipart) -> Result<Response> {
 
 Streaming a field by hand:
 
-```rust,ignore
+```rust
+use tokio::io::AsyncWriteExt;
+use toxi_core::multipart::Multipart;
+use toxi_core::Result;
+
+# async fn example(form: &mut Multipart, sink: &mut tokio::fs::File) -> Result<u64> {
 let mut field = form.next_field().await?.expect("a field");
 while let Some(chunk) = field.chunk().await? {
     sink.write_all(&chunk).await?;
 }
 let total = field.bytes_read();
+# Ok(total)
+# }
 ```
 
 ## Limits

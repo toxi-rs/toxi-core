@@ -15,7 +15,7 @@ toxi-config = "4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-```rust
+```rust,no_run
 use toxi_core::{Response, Result, Router, Server};
 
 async fn hello() -> Result<Response> {
@@ -102,9 +102,10 @@ exists under another method is a 405 rather than a 404.
 
 ## Feature flags
 
-`default = ["h1"]`, Toxi's own HTTP/1.1 codec. Turn it off and hyper serves
-everything; even with it on, hyper gets any HTTP/2 preface or `Upgrade`
-with the bytes already read replayed into it.
+`default = ["h1", "tls-ring"]`: Toxi's own HTTP/1.1 codec and the ring
+crypto provider. Turn `h1` off and hyper serves everything; even with it
+on, hyper gets any HTTP/2 preface or `Upgrade` with the bytes already read
+replayed into it.
 
 | Flag | Brings | Crates over the 87 a default build resolves |
 | --- | --- | --- |
@@ -114,22 +115,25 @@ with the bytes already read replayed into it.
 | `client` | a pooled HTTP client | +4 |
 | `lambda` | an AWS Lambda custom runtime | +0 |
 | `http3` | HTTP/3 over QUIC | +26 |
-| `tls-ring` | the ring crypto provider | +0 |
-| `tls-aws-lc` | the aws-lc-rs crypto provider | +2 |
+| `tls-ring` | the ring crypto provider | base |
+| `tls-aws-lc` | the aws-lc-rs crypto provider | +2, ring out |
 
 `http3` is the expensive one, which is why it is not in the facade's `full`
 either.
 
 **`tls-ring` and `tls-aws-lc` are the pair to read carefully.** `rustls` is
-a non-optional dependency declared with `features = ["ring", ...]`, so ring
-is compiled into every build and TLS works with no TLS feature named at
-all; `tls-ring` enables what that declaration already enables. `tls-aws-lc`
-adds aws-lc-rs **alongside** ring, not instead of it, because Cargo
-features are additive and ring is not optional here. There is no
-combination that leaves aws-lc-rs as the only provider, and that is the
-sense in which the two are exclusive.
+a non-optional dependency, but no provider is named in its declaration, so
+the provider is whichever of the two features is on and a build with
+neither stops at a `compile_error!`. `tls-ring` is in `default`, and
+aws-lc-rs therefore means default features off:
 
-The cost of having both compiled in is that rustls can no longer work out a
+```text
+cargo build --no-default-features --features h1,tls-aws-lc
+```
+
+Cargo features add rather than replace, so naming `tls-aws-lc` with the
+defaults left on compiles ring beside it. That build works and chooses
+aws-lc-rs, but it is the case where rustls can no longer work out a
 provider from crate features and panics the first time something builds a
 config without naming one. Everything in this crate goes through
 `tls::default_provider()`, which returns aws-lc-rs when `tls-aws-lc` is on
@@ -242,7 +246,8 @@ while testing none of it.
 
 ```text
 cargo check --all-targets
-cargo check --all-targets --no-default-features
+cargo check --all-targets --no-default-features --features tls-ring
+cargo check --all-targets --no-default-features --features tls-aws-lc
 cargo check --all-targets --features ws,grpc,multipart,client,lambda
 cargo test --features ws,grpc,multipart,client,lambda
 cargo test --no-default-features --features http3,tls-aws-lc --test http3_tls

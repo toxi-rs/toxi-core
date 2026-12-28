@@ -1,5 +1,9 @@
 # AWS Lambda
 
+Blocks that list signatures below are listings rather than examples: they
+are marked `ignore` so the build does not try to compile a declaration out
+of context. Everything else on this page is compiled by `cargo test`.
+
 Behind the `lambda` feature. A custom runtime that polls the Lambda
 runtime API and routes each invocation through the same `Router` a server
 uses, so one set of handlers serves a function and a server.
@@ -33,7 +37,7 @@ pub struct Invocation {
 }
 ```
 
-```rust,ignore
+```rust,no_run
 use toxi_core::{Response, Result, Router, Server};
 use toxi_core::serverless;
 
@@ -142,7 +146,7 @@ only when it is a 5xx. An HTTP caller wants a status code, and a retry of a
 runtime API as a real function error, because the trigger is the thing that
 should see it and decide about a retry.
 
-```rust,ignore
+```rust,no_run
 use serde_json::{json, Value};
 use toxi_core::serverless;
 

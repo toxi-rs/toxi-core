@@ -4,9 +4,29 @@
 //! format with more than one message on one side or the other, and the
 //! status still arrives last, in the trailers.
 //!
-//! ```rust,ignore
-//! router.post("/shop.Catalog/Watch", grpc::server_stream(|_ctx, req: Watch| {
-//!     futures_util::stream::iter(prices(&req.sku).map(Ok))
+//! ```rust
+//! use toxi_core::grpc::{self, GrpcContext};
+//! use toxi_core::{Result, Router};
+//!
+//! #[derive(Clone, PartialEq, prost::Message)]
+//! struct Watch {
+//!     #[prost(string, tag = "1")]
+//!     sku: String,
+//! }
+//!
+//! #[derive(Clone, PartialEq, prost::Message)]
+//! struct Price {
+//!     #[prost(uint32, tag = "1")]
+//!     cents: u32,
+//! }
+//!
+//! fn prices(_sku: &str) -> impl Iterator<Item = Price> {
+//!     (0..3).map(|cents| Price { cents })
+//! }
+//!
+//! let mut router = Router::new();
+//! router.post("/shop.Catalog/Watch", grpc::server_stream(|_ctx: GrpcContext, req: Watch| {
+//!     futures_util::stream::iter(prices(&req.sku).map(Result::Ok))
 //! }));
 //! ```
 

@@ -9,6 +9,10 @@
 //! protoc --include_imports --descriptor_set_out=shop.pb shop.proto
 //! ```
 //!
+//! This one stays `ignore` on purpose: it needs a `shop.pb` that only
+//! `protoc` can write, so there is nothing for the build to compile it
+//! against.
+//!
 //! ```rust,ignore
 //! let reflection = ServerReflection::from_descriptor_set(include_bytes!("../shop.pb"))?;
 //! router.post(reflection::INFO, reflection.handler());

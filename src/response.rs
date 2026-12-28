@@ -84,8 +84,8 @@ impl ToxiResponse {
     ///
     /// Handy with `serde_json::json!()` for inline JSON without defining a struct:
     ///
-    /// ```rust,ignore
-    /// use toxi::prelude::*;
+    /// ```rust
+    /// use toxi_core::{json, Response, Result};
     ///
     /// async fn handler() -> Result<Response> {
     ///     Ok(Response::json(json!({"status": "ok", "count": 42})))
@@ -118,8 +118,8 @@ impl ToxiResponse {
     /// This is a convenience that works directly with `serde_json::json!()`
     /// output, letting you write inline JSON without any serde import:
     ///
-    /// ```rust,ignore
-    /// use toxi::prelude::*;
+    /// ```rust
+    /// use toxi_core::{json, Response, Result};
     ///
     /// async fn handler() -> Result<Response> {
     ///     Ok(Response::json_val(json!({"message": "Hello!"})))
@@ -176,16 +176,20 @@ impl ToxiResponse {
     /// a client sees the response start before the body exists. Nothing is
     /// buffered on the way out.
     ///
-    /// ```rust,ignore
-    /// let (tx, body) = Body::channel();
-    /// tokio::spawn(async move {
-    ///     while let Some(chunk) = export.next().await {
-    ///         if tx.send(chunk).await.is_err() {
-    ///             break; // client hung up
+    /// ```rust
+    /// use toxi_core::{Body, Response, Result};
+    ///
+    /// async fn export(mut rows: Vec<String>) -> Result<Response> {
+    ///     let (tx, body) = Body::channel();
+    ///     tokio::spawn(async move {
+    ///         for chunk in rows.drain(..) {
+    ///             if tx.send(chunk).await.is_err() {
+    ///                 break; // client hung up
+    ///             }
     ///         }
-    ///     }
-    /// });
-    /// Ok(Response::stream("text/csv", body))
+    ///     });
+    ///     Ok(Response::stream("text/csv", body))
+    /// }
     /// ```
     pub fn stream(content_type: &'static str, body: crate::types::Body) -> Self {
         let res = Response::builder()
@@ -207,17 +211,22 @@ impl ToxiResponse {
     /// event into the wire format this expects, and `examples/sse.rs` in the
     /// `toxi` crate is a working endpoint with a browser client.
     ///
-    /// ```rust,ignore
-    /// let (tx, body) = Body::channel();
-    /// tokio::spawn(async move {
-    ///     loop {
-    ///         if tx.send(SseEvent::new("tick").to_sse_string()).await.is_err() {
-    ///             break;
+    /// ```rust
+    /// use std::time::Duration;
+    /// use toxi_core::{Body, Response, Result};
+    ///
+    /// async fn ticks() -> Result<Response> {
+    ///     let (tx, body) = Body::channel();
+    ///     tokio::spawn(async move {
+    ///         loop {
+    ///             if tx.send("data: tick\n\n").await.is_err() {
+    ///                 break;
+    ///             }
+    ///             tokio::time::sleep(Duration::from_secs(1)).await;
     ///         }
-    ///         tokio::time::sleep(Duration::from_secs(1)).await;
-    ///     }
-    /// });
-    /// Ok(Response::event_stream(body))
+    ///     });
+    ///     Ok(Response::event_stream(body))
+    /// }
     /// ```
     pub fn event_stream(body: crate::types::Body) -> Self {
         let res = Response::builder()
@@ -273,12 +282,13 @@ impl From<Error> for ToxiResponse {
 ///
 /// # Examples
 ///
-/// ```rust,ignore
-/// use toxi_core::response::helpers::{json, text, html};
+/// ```rust
+/// use toxi_core::response::helpers::{html, text};
+/// use toxi_core::{json_response, Result, ToxiResponse};
 ///
 /// // Create a JSON response with inline data
 /// async fn handler() -> Result<ToxiResponse> {
-///     Ok(json!({
+///     Ok(json_response!({
 ///         "status": "ok",
 ///         "count": 42
 ///     }))
@@ -304,8 +314,9 @@ pub mod helpers {
     ///
     /// # Examples
     ///
-    /// ```rust,ignore
+    /// ```rust
     /// use toxi_core::response::helpers::json;
+    /// use toxi_core::ToxiResponse;
     ///
     /// // With a struct
     /// #[derive(serde::Serialize)]
@@ -330,8 +341,10 @@ pub mod helpers {
     ///
     /// # Examples
     ///
-    /// ```rust,ignore
+    /// ```rust
     /// use toxi_core::response::helpers::text;
+    /// use toxi_core::ToxiResponse;
+    ///
     /// async fn handler() -> ToxiResponse {
     ///     text("Hello, world!")
     /// }
@@ -345,8 +358,10 @@ pub mod helpers {
     ///
     /// # Examples
     ///
-    /// ```rust,ignore
+    /// ```rust
     /// use toxi_core::response::helpers::html;
+    /// use toxi_core::ToxiResponse;
+    ///
     /// async fn handler() -> ToxiResponse {
     ///     html("<h1>Hello</h1>")
     /// }
@@ -385,8 +400,8 @@ pub mod helpers {
 ///
 /// # Examples
 ///
-/// ```rust,ignore
-/// use toxi::prelude::*;
+/// ```rust
+/// use toxi_core::{json_response, Response, Result};
 ///
 /// // Simple status response
 /// async fn health() -> Result<Response> {

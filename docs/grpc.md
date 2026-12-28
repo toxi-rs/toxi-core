@@ -1,5 +1,9 @@
 # gRPC
 
+Blocks that list signatures below are listings rather than examples: they
+are marked `ignore` so the build does not try to compile a declaration out
+of context. Everything else on this page is compiled by `cargo test`.
+
 Behind the `grpc` feature. Framing, status trailers, all four call shapes
 on both halves, server reflection and the health service, over the HTTP/2
 the server already serves. It pulls in `prost`, hyper's client half and the
@@ -382,7 +386,18 @@ mesh.
 re-encoded `grpc-timeout` holding what is left and a `traceparent` carrying
 this hop's own span id. That is what a handler hands to the next call:
 
-```rust,ignore
+```rust
+use std::sync::Arc;
+use toxi_core::grpc::{self, GrpcClient, GrpcContext};
+use toxi_core::Result;
+
+# const GET_ITEM: &str = "/shop.Catalog/GetItem";
+# #[derive(Clone, PartialEq, prost::Message)]
+# struct Ask { #[prost(string, tag = "1")] sku: String }
+# #[derive(Clone, PartialEq, prost::Message)]
+# struct Reply { #[prost(string, tag = "1")] sku: String }
+# fn example(catalog: Arc<GrpcClient>) {
+# let _ =
 grpc::unary_ctx(move |ctx: GrpcContext, req: Ask| {
     let catalog = catalog.clone();
     async move {
@@ -390,6 +405,8 @@ grpc::unary_ctx(move |ctx: GrpcContext, req: Ask| {
         Result::Ok(item)
     }
 })
+# ;
+# }
 ```
 
 `remaining()` saturates at zero rather than going negative, and `expired()`
@@ -411,6 +428,10 @@ impl ServerReflection {
     pub fn handler(&self) -> impl Fn(ToxiRequest) -> ... + Clone + Send + Sync + 'static;
 }
 ```
+
+This one stays `ignore`, because it needs a `shop.pb` that only `protoc`
+can write and there is nothing in the repository for the build to compile
+it against.
 
 ```rust,ignore
 // protoc --include_imports --descriptor_set_out=shop.pb shop.proto
@@ -468,7 +489,11 @@ impl HealthRegistry {
 
 `Check` only; there is no `Watch`.
 
-```rust,ignore
+```rust
+use toxi_core::grpc::health::{self, HealthRegistry};
+use toxi_core::Router;
+
+# let mut router = Router::new();
 let health = HealthRegistry::new();
 health.set_serving("shop.Catalog");
 router.post(health::CHECK, health.handler());

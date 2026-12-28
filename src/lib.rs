@@ -246,3 +246,54 @@ pub mod __private {
     // macros reach serde_json through here so user crates don't need it
     pub use serde_json;
 }
+
+// The README and the pages under docs/ are compiled as doctests, so an
+// example that stops matching the code fails the build instead of sitting
+// there misleading someone. Each page is gated on the feature its
+// examples need, so every combination CI runs compiles the pages it has.
+#[cfg(doctest)]
+mod prose {
+    #[doc = include_str!("../README.md")]
+    pub struct Readme;
+
+    #[doc = include_str!("../docs/features.md")]
+    pub struct Features;
+
+    #[doc = include_str!("../docs/routing.md")]
+    pub struct Routing;
+
+    #[doc = include_str!("../docs/responses.md")]
+    pub struct Responses;
+
+    #[doc = include_str!("../docs/errors.md")]
+    pub struct Errors;
+
+    #[doc = include_str!("../docs/context.md")]
+    pub struct Context;
+
+    #[doc = include_str!("../docs/server.md")]
+    pub struct TheServer;
+
+    #[doc = include_str!("../docs/tls.md")]
+    pub struct Tls;
+
+    #[cfg(feature = "client")]
+    #[doc = include_str!("../docs/client.md")]
+    pub struct HttpClient;
+
+    #[cfg(feature = "grpc")]
+    #[doc = include_str!("../docs/grpc.md")]
+    pub struct Grpc;
+
+    #[cfg(feature = "ws")]
+    #[doc = include_str!("../docs/websocket.md")]
+    pub struct WebSocket;
+
+    #[cfg(feature = "multipart")]
+    #[doc = include_str!("../docs/multipart.md")]
+    pub struct Multipart;
+
+    #[cfg(feature = "lambda")]
+    #[doc = include_str!("../docs/lambda.md")]
+    pub struct Lambda;
+}

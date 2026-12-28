@@ -229,14 +229,40 @@ where
 /// service three hops in instead of leaving it working on an answer nobody
 /// is waiting for.
 ///
-/// ```rust,ignore
-/// router.post(GET_ORDER, grpc::unary_ctx(move |ctx, req: OrderRequest| {
+/// ```rust
+/// use std::sync::Arc;
+/// use toxi_core::grpc::{self, GrpcClient, GrpcContext};
+/// use toxi_core::{Result, Router};
+///
+/// # const GET_ORDER: &str = "/shop.Orders/GetOrder";
+/// # const GET_ITEM: &str = "/shop.Catalog/GetItem";
+/// #[derive(Clone, PartialEq, prost::Message)]
+/// struct OrderRequest {
+///     #[prost(string, tag = "1")]
+///     sku: String,
+/// }
+///
+/// #[derive(Clone, PartialEq, prost::Message)]
+/// struct Item {
+///     #[prost(string, tag = "1")]
+///     sku: String,
+/// }
+///
+/// #[derive(Clone, PartialEq, prost::Message)]
+/// struct Order {
+///     #[prost(message, optional, tag = "1")]
+///     item: Option<Item>,
+/// }
+///
+/// # fn example(catalog: Arc<GrpcClient>, router: &mut Router) {
+/// router.post(GET_ORDER, grpc::unary_ctx(move |ctx: GrpcContext, req: OrderRequest| {
 ///     let catalog = catalog.clone();
 ///     async move {
-///         let item: Item = catalog.unary_with(GET_ITEM, &lookup, &ctx.outgoing()).await?;
-///         Ok(Order { item: Some(item) })
+///         let item: Item = catalog.unary_with(GET_ITEM, &req, &ctx.outgoing()).await?;
+///         Result::Ok(Order { item: Some(item) })
 ///     }
 /// }));
+/// # }
 /// ```
 pub fn unary_ctx<Req, Res, F, Fut>(f: F) -> impl Fn(ToxiRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToxiResponse>> + Send>>
     + Clone

@@ -1,7 +1,9 @@
 //! JSON without a second dependency - writing a handler shouldn't mean adding
 //! serde_json to your Cargo.toml.
 //!
-//! ```rust,ignore
+//! ```rust
+//! use toxi_core::{json, Json, Response, Result, Value};
+//!
 //! async fn health() -> Result<Response> {
 //!     Ok(Response::json(json!({ "status": "ok" })))
 //! }
@@ -85,8 +87,11 @@ impl From<Error> for crate::error::Error {
 /// Build a JSON value inline. Same syntax you already know, routed through
 /// `$crate` so the caller needs nothing in its Cargo.toml.
 ///
-/// ```rust,ignore
+/// ```rust
+/// use toxi_core::json;
+///
 /// let body = json!({ "user": { "name": "Alice" }, "count": 42 });
+/// assert_eq!(body["user"]["name"], "Alice");
 /// ```
 #[macro_export]
 macro_rules! json {

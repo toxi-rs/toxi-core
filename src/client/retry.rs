@@ -13,12 +13,16 @@ use super::error::ClientError;
 
 /// When to try again, and how long to wait first.
 ///
-/// ```rust,ignore
+/// ```rust
+/// use toxi_core::client::RetryPolicy;
+/// use toxi_core::StatusCode;
+///
 /// // the safe default: refused connections, idempotent methods, two retries
 /// let policy = RetryPolicy::new();
 ///
 /// // a downstream you have decided is safe to hit twice
 /// let policy = RetryPolicy::new().on_status(&[StatusCode::SERVICE_UNAVAILABLE]);
+/// # let _ = policy;
 /// ```
 #[derive(Clone, Debug)]
 pub struct RetryPolicy {

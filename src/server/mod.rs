@@ -176,8 +176,10 @@ where
     /// An address that cannot be read is reported by [`run`](Self::run) rather
     /// than here, so the builder chain stays unbroken.
     ///
-    /// ```rust,ignore
-    /// Server::new(router).bind(8080).run().await
+    /// ```rust,no_run
+    /// # async fn example(router: toxi_core::Router) -> toxi_core::Result<()> {
+    /// toxi_core::Server::new(router).bind(8080).run().await
+    /// # }
     /// ```
     pub fn bind(mut self, addr: impl ListenAddr) -> Self {
         self.addr = Some(addr.listen_addr());
@@ -195,13 +197,13 @@ where
     /// Requests exceeding this limit receive a `413 Payload Too Large` response.
     /// Default is 10 MB.
     ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// Server::new(router)
+    /// ```rust,no_run
+    /// # async fn example(router: toxi_core::Router, addr: &str) -> toxi_core::Result<()> {
+    /// toxi_core::Server::new(router)
     ///     .with_body_limit(5 * 1024 * 1024) // 5 MB
     ///     .listen(addr)
     ///     .await
+    /// # }
     /// ```
     pub fn with_body_limit(mut self, max_bytes: usize) -> Self {
         self.max_body_size = max_bytes;
@@ -366,8 +368,10 @@ where
     /// obeyed without the application mentioning it. Failing all of those,
     /// `127.0.0.1:3000`.
     ///
-    /// ```rust,ignore
-    /// Server::new(router).run().await
+    /// ```rust,no_run
+    /// # async fn example(router: toxi_core::Router) -> toxi_core::Result<()> {
+    /// toxi_core::Server::new(router).run().await
+    /// # }
     /// ```
     pub async fn run(mut self) -> Result<()> {
         let addr = match self.addr.take() {
@@ -464,7 +468,8 @@ where
     /// Deprecated. Run the two listeners yourself: the TCP half is a
     /// [`SecureServer`](crate::tls::SecureServer), which has settings this
     /// signature cannot reach, and the UDP half is
-    /// [`Http3Server::listen`].
+    /// [`Http3Server::listen`]. The example stays `ignore`: no doctest
+    /// build carries `http3`, so there is nothing to compile it against.
     ///
     /// ```rust,ignore
     /// use toxi_core::server::{http3_server::create_tls_config, Http3Server};

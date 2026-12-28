@@ -59,15 +59,17 @@ use serde::de::DeserializeOwned;
 /// Extract typed path parameters from the request
 ///
 /// # Example
-/// ```ignore
+/// ```rust
+/// use serde::Deserialize;
+/// use toxi_core::{json, Path, Response, Result};
+///
 /// #[derive(Deserialize)]
 /// struct UserPath {
 ///     id: u64,
 /// }
 ///
-/// async fn get_user(Path(params): Path<UserPath>) -> Result<Json<User>> {
-///     let user = User::find(params.id).await?;
-///     Ok(Json(user))
+/// async fn get_user(Path(params): Path<UserPath>) -> Result<Response> {
+///     Ok(Response::json(json!({ "id": params.id })))
 /// }
 /// ```
 pub struct Path<T>(pub T);
@@ -75,16 +77,18 @@ pub struct Path<T>(pub T);
 /// Extract typed query parameters from the request
 ///
 /// # Example
-/// ```ignore
+/// ```rust
+/// use serde::Deserialize;
+/// use toxi_core::{json, Query, Response, Result};
+///
 /// #[derive(Deserialize)]
 /// struct Pagination {
 ///     page: u32,
 ///     limit: u32,
 /// }
 ///
-/// async fn list_users(Query(params): Query<Pagination>) -> Result<Json<Vec<User>>> {
-///     let users = User::paginate(params.page, params.limit).await?;
-///     Ok(Json(users))
+/// async fn list_users(Query(params): Query<Pagination>) -> Result<Response> {
+///     Ok(Response::json(json!({ "page": params.page, "limit": params.limit })))
 /// }
 /// ```
 pub struct Query<T>(pub T);
@@ -92,16 +96,18 @@ pub struct Query<T>(pub T);
 /// Extract and deserialize JSON request body
 ///
 /// # Example
-/// ```ignore
+/// ```rust
+/// use serde::Deserialize;
+/// use toxi_core::{json, Json, Response, Result};
+///
 /// #[derive(Deserialize)]
 /// struct CreateUser {
 ///     name: String,
 ///     email: String,
 /// }
 ///
-/// async fn create_user(Json(data): Json<CreateUser>) -> Result<Json<User>> {
-///     let user = User::create(data).await?;
-///     Ok(Json(user))
+/// async fn create_user(Json(data): Json<CreateUser>) -> Result<Response> {
+///     Ok(Response::json(json!({ "name": data.name, "email": data.email })))
 /// }
 /// ```
 pub struct Json<T>(pub T);
@@ -112,8 +118,8 @@ pub struct Json<T>(pub T);
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use toxi::prelude::*;
+/// ```rust
+/// use toxi_core::{Error, FromRequest, Request, Response, Result};
 ///
 /// struct MyExtractor(String);
 ///
@@ -291,9 +297,15 @@ impl<T: serde::Serialize> Json<T> {
 /// Extract application state from request extensions
 ///
 /// # Example
-/// ```ignore
+/// ```rust
+/// use std::sync::Arc;
+/// use toxi_core::{Response, Result, State};
+///
+/// #[derive(Clone)]
+/// struct AppState { name: String }
+///
 /// async fn handler(State(state): State<Arc<AppState>>) -> Result<Response> {
-///     // use state
+///     Ok(Response::text(state.name.clone()))
 /// }
 /// ```
 pub struct State<T>(pub T);
@@ -322,15 +334,19 @@ impl<T: Clone + Send + Sync + 'static> FromRequest for State<T> {
 /// Extract form data from the request body
 ///
 /// # Example
-/// ```ignore
+/// ```rust
+/// use serde::Deserialize;
+/// use toxi_core::{Form, Response, Result};
+///
 /// #[derive(Deserialize)]
 /// struct LoginForm {
 ///     username: String,
 ///     password: String,
 /// }
 ///
-/// async fn login(Form(data): Form<LoginForm>) -> Result<Json<Session>> {
-///     // process login
+/// async fn login(Form(data): Form<LoginForm>) -> Result<Response> {
+///     let _ = data.password;
+///     Ok(Response::text(data.username))
 /// }
 /// ```
 pub struct Form<T>(pub T);
@@ -364,10 +380,12 @@ impl<T: DeserializeOwned + Send> FromRequest for Form<T> {
 /// Extract cookies from the request
 ///
 /// # Example
-/// ```ignore
+/// ```rust
+/// use toxi_core::{Cookies, Response, Result};
+///
 /// async fn handler(cookies: Cookies) -> Result<Response> {
 ///     if let Some(token) = cookies.get("auth_token") {
-///         // use token
+///         return Ok(Response::text(token.to_string()));
 ///     }
 ///     Ok(Response::text("OK"))
 /// }
@@ -418,9 +436,11 @@ impl FromRequest for Cookies {
 /// Extract raw request body as string
 ///
 /// # Example
-/// ```ignore
+/// ```rust
+/// use toxi_core::{RawBody, Response, Result};
+///
 /// async fn webhook_handler(RawBody(raw): RawBody<String>) -> Result<Response> {
-///     // process raw body
+///     let _ = raw.len();
 ///     Ok(Response::text("Received"))
 /// }
 /// ```
@@ -457,10 +477,12 @@ impl FromRequest for RawBody<Vec<u8>> {
 /// Extractor for WebSocket upgrade requests
 ///
 /// # Example
-/// ```ignore
+/// ```rust
+/// use toxi_core::{Response, Result, WebSocketUpgrade};
+///
 /// async fn ws_handler(ws: WebSocketUpgrade) -> Result<Response> {
-///     Ok(ws.on_upgrade(|socket| async move {
-///         // use socket
+///     Ok(ws.on_upgrade(|_socket, _extensions| async move {
+///         // talk to the client here
 ///     }))
 /// }
 /// ```
@@ -556,10 +578,12 @@ impl FromRequest for WebSocketUpgrade {
 /// Built on demand rather than stashed on every request, so a handler that
 /// does not ask pays nothing.
 ///
-/// ```rust,ignore
+/// ```rust
+/// use toxi_core::{json, Response, Result, Trace};
+///
 /// async fn handler(Trace(trace): Trace) -> Result<Response> {
 ///     log::info!(target: "shop", "trace={} checkout", trace.trace_id());
-///     Ok(json!({ "ok": true }))
+///     Ok(Response::json(json!({ "ok": true })))
 /// }
 /// ```
 pub struct Trace(pub crate::trace::TraceContext);

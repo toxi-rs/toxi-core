@@ -4,17 +4,29 @@
 //! 0, 0, 1], 8080))` before it can say hello. Anything here that reads like an
 //! address is one:
 //!
-//! ```rust,ignore
-//! Server::new(router).listen(8080).await
-//! Server::new(router).listen("0.0.0.0:8080").await
-//! Server::new(router).listen("localhost:3000").await
-//! Server::new(router).listen(([0, 0, 0, 0], 80)).await
+//! ```rust,no_run
+//! use toxi_core::{ListenAddr, Result, Router, Server};
+//!
+//! async fn serve(addr: impl ListenAddr) -> Result<()> {
+//!     Server::new(Router::new()).listen(addr).await
+//! }
+//!
+//! # async fn example() -> Result<()> {
+//! serve(8080).await?;
+//! serve("0.0.0.0:8080").await?;
+//! serve("localhost:3000").await?;
+//! serve(([0, 0, 0, 0], 80)).await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Or say nothing at all and let `toxi.toml` and the environment decide:
 //!
-//! ```rust,ignore
-//! Server::new(router).run().await
+//! ```rust,no_run
+//! # use toxi_core::{Result, Router, Server};
+//! # async fn example() -> Result<()> {
+//! Server::new(Router::new()).run().await
+//! # }
 //! ```
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};

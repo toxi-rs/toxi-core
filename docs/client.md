@@ -1,5 +1,9 @@
 # The HTTP client
 
+Blocks that list signatures below are listings rather than examples: they
+are marked `ignore` so the build does not try to compile a declaration out
+of context. Everything else on this page is compiled by `cargo test`.
+
 Behind the `client` feature. It is hyper's pooled client on the hyper the
 server already runs on, carrying the same `Body` type, so a handler can
 hand an incoming body to an outbound call and a proxy passes one through

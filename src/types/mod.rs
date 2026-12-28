@@ -121,12 +121,12 @@ impl<B: Default + From<BoxBody>> From<ToxiResponse> for hyper::Response<B> {
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use toxi::prelude::*;
+/// ```rust
+/// use toxi_core::Result;
 ///
-/// let parsed: Result<Vec<String>> = items.into_iter().map(|s| {
-///     Ok(s.to_string())
-/// }).collect();
+/// let items = ["a", "b"];
+/// let parsed: Result<Vec<String>> = items.into_iter().map(|s| Ok(s.to_string())).collect();
+/// assert_eq!(parsed.unwrap(), ["a", "b"]);
 /// ```
 #[inline]
 #[allow(non_snake_case)]

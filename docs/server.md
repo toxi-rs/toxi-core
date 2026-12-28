@@ -1,5 +1,9 @@
 # The server
 
+Blocks that list signatures below are listings rather than examples: they
+are marked `ignore` so the build does not try to compile a declaration out
+of context. Everything else on this page is compiled by `cargo test`.
+
 `Server<S>` wraps anything that is a `tower::Service` from `ToxiRequest` to
 `ToxiResponse` with `Error = Error`, which a `Router` is.
 
@@ -322,6 +326,9 @@ impl<S> Server<S> {
 
 `listen_h3` is deprecated. Run the two listeners yourself, which is all it
 does now and gives you the settings its four arguments cannot reach:
+
+This one stays `ignore`: no doctest build carries the `http3` feature, so
+`Http3Server` is not compiled into one.
 
 ```rust,ignore
 use toxi_core::server::{http3_server::create_tls_config, Http3Server};

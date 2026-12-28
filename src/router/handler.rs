@@ -150,19 +150,19 @@ where
 /// is to bundle some of them into one type that implements
 /// [`FromRequest`](crate::extract::FromRequest) and take that:
 ///
-/// ```rust,ignore
+/// ```rust
+/// use toxi_core::{Cookies, FromRequest, Request, Result, Trace};
+///
 /// struct Context {
-///     user: AuthUser,
-///     tenant: Tenant,
-///     tracing: RequestId,
+///     cookies: Cookies,
+///     trace: Trace,
 /// }
 ///
 /// impl FromRequest for Context {
 ///     async fn from_request(req: &mut Request) -> Result<Self> {
 ///         Ok(Self {
-///             user: AuthUser::from_request(req).await?,
-///             tenant: Tenant::from_request(req).await?,
-///             tracing: RequestId::from_request(req).await?,
+///             cookies: Cookies::from_request(req).await?,
+///             trace: Trace::from_request(req).await?,
 ///         })
 ///     }
 /// }
@@ -211,11 +211,20 @@ impl_handler_for_fn!(T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12);
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use toxi::prelude::*;
+/// ```rust
+/// use std::sync::Arc;
+/// use toxi_core::{handler_fn, Response, Result, Router, State};
+///
+/// #[derive(Clone)]
+/// struct AppState;
+///
+/// async fn my_handler(State(_s): State<Arc<AppState>>) -> Result<Response> {
+///     Ok(Response::text("users"))
+/// }
 ///
 /// // This compiles because the function matches Handler<(State<Arc<AppState>>,)>
 /// let h = handler_fn(my_handler);
+/// let mut router = Router::new();
 /// router.get("/users", h);
 ///
 /// // This would fail at compile time with a clear error if the function
@@ -236,14 +245,20 @@ impl<H, Args> IntoHandler<Args> for H where H: Handler<Args> {}
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use toxi::prelude::*;
+/// ```rust
+/// use std::sync::Arc;
+/// use toxi_core::response::helpers;
+/// use toxi_core::{handler_fn, json, Result, Router, State, ToxiResponse};
 ///
-/// async fn index(State(s): State<Arc<AppState>>) -> Result<ToxiResponse> {
-///     Ok(response::json(serde_json::json!({"ok": true})))
+/// #[derive(Clone)]
+/// struct AppState;
+///
+/// async fn index(State(_s): State<Arc<AppState>>) -> Result<ToxiResponse> {
+///     Ok(helpers::json(json!({"ok": true})))
 /// }
 ///
 /// // Verified at compile time:
+/// let mut router = Router::new();
 /// router.get("/", handler_fn(index));
 /// ```
 pub fn handler_fn<H, Args>(handler: H) -> H

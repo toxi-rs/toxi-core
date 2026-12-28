@@ -25,9 +25,12 @@ enum Repr {
 impl BodyError {
     /// Wrap an error, or a message.
     ///
-    /// ```rust,ignore
-    /// BodyError::new("the export cursor went away")
-    /// BodyError::new(db_error)
+    /// ```rust
+    /// use toxi_core::BodyError;
+    ///
+    /// let from_text = BodyError::new("the export cursor went away");
+    /// let from_error = BodyError::new(std::io::Error::other("the cursor went away"));
+    /// # let _ = (from_text, from_error);
     /// ```
     pub fn new(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         BodyError(Repr::Other(error.into()))
@@ -205,7 +208,10 @@ impl Body {
     /// The channel is bounded, so a reader that stops reading stops the
     /// producer rather than queueing the whole export in memory.
     ///
-    /// ```rust,ignore
+    /// ```rust
+    /// use toxi_core::{Body, BodyError};
+    ///
+    /// # async fn example(rows: Vec<std::result::Result<String, std::io::Error>>) -> Body {
     /// let (tx, body) = Body::channel();
     /// tokio::spawn(async move {
     ///     for row in rows {
@@ -215,6 +221,8 @@ impl Body {
     ///         }
     ///     }
     /// });
+    /// # body
+    /// # }
     /// ```
     pub fn channel() -> (BodySender, Self) {
         Self::channel_with_depth(CHANNEL_DEPTH)

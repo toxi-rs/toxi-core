@@ -1,5 +1,9 @@
 # What a call carries across a hop
 
+Blocks that list signatures below are listings rather than examples: they
+are marked `ignore` so the build does not try to compile a declaration out
+of context. Everything else on this page is compiled by `cargo test`.
+
 Two things travel with a request whatever protocol it is on: how long the
 caller is still prepared to wait, and which trace it belongs to. Both
 modules are always compiled and neither needs a feature.

@@ -1,5 +1,9 @@
 # TLS
 
+Blocks that list signatures below are listings rather than examples: they
+are marked `ignore` so the build does not try to compile a declaration out
+of context. Everything else on this page is compiled by `cargo test`.
+
 `toxi_core::tls` is always compiled. No feature beyond the crypto provider
 is needed to serve HTTPS, because rustls is not an optional dependency.
 `tls-ring` is in the default feature set and `tls-aws-lc` is the other
@@ -239,8 +243,12 @@ so mTLS is TCP only. Over HTTP/3, hand `Http3Server::listen` a
 
 ## The crypto provider
 
-```rust,ignore
-pub fn default_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider>;
+```rust
+use std::sync::Arc;
+use rustls::crypto::CryptoProvider;
+
+let provider: Arc<CryptoProvider> = toxi_core::tls::default_provider();
+assert!(!provider.cipher_suites.is_empty());
 ```
 
 One place, one decision: aws-lc-rs when `tls-aws-lc` is on, ring
@@ -262,11 +270,20 @@ process-level CryptoProvider from Rustls crate features" as soon as a second
 provider joins the build, from `tls-aws-lc` on top of the defaults or from
 another crate in the graph:
 
-```rust,ignore
+```rust,no_run
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+# fn example(
+#     certs: Vec<CertificateDer<'static>>,
+#     key: PrivateKeyDer<'static>,
+# ) -> Result<(), Box<dyn std::error::Error>> {
 let config = rustls::ServerConfig::builder_with_provider(toxi_core::tls::default_provider())
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
     .with_single_cert(certs, key)?;
+# let _ = config;
+# Ok(())
+# }
 ```
 
 Calling `default_provider()` once at startup also covers the plain

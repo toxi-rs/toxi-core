@@ -198,7 +198,10 @@ impl Router {
     /// **cannot** be used with this method. These middleware change the HTTP response body type,
     /// which is incompatible with the `Endpoint` trait that expects `ToxiResponse`.
     ///
-    /// For such middleware, use `ServiceBuilder` instead:
+    /// For such middleware, use `ServiceBuilder` instead. This one stays
+    /// `ignore`: `tower` is taken here with default features off, for
+    /// `Layer` alone, and `tower-http` is not a dependency at all, so
+    /// neither name resolves in this crate's own build.
     /// ```rust,ignore
     /// let service = ServiceBuilder::new()
     ///     .layer(CorsLayer::permissive())

@@ -1,13 +1,15 @@
 //! `grpc.health.v1.Health`, the check every load balancer and sidecar asks
 //! for.
 //!
-//! ```rust,ignore
+//! ```rust
+//! use toxi_core::grpc::health::{self, HealthRegistry};
+//! use toxi_core::Router;
+//!
 //! let health = HealthRegistry::new();
 //! health.set_serving("shop.Catalog");
 //!
 //! let mut router = Router::new();
 //! router.post(health::CHECK, health.handler());
-//! router.post(GET_ITEM, grpc::unary(get_item));
 //!
 //! // on SIGTERM, before the drain
 //! health.set_all_not_serving();

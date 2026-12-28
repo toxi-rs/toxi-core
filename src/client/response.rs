@@ -14,9 +14,14 @@ use crate::types::Body;
 /// The body is the same [`Body`] the server hands a handler, so a proxy can
 /// take it off one and put it on the other without a copy:
 ///
-/// ```rust,ignore
-/// let upstream = client.get(url).send().await?;
-/// Ok(Response::new(upstream.into_inner()))
+/// ```rust
+/// use toxi_core::client::Client;
+/// use toxi_core::{Response, Result};
+///
+/// async fn proxy(client: &Client, url: &str) -> Result<Response> {
+///     let upstream = client.get(url).send().await?;
+///     Ok(Response::from(upstream.into_inner()))
+/// }
 /// ```
 pub struct ClientResponse {
     inner: http::Response<Body>,

@@ -1,5 +1,9 @@
 # Responses and bodies
 
+Blocks that list signatures below are listings rather than examples: they
+are marked `ignore` so the build does not try to compile a declaration out
+of context. Everything else on this page is compiled by `cargo test`.
+
 ## Response
 
 `Response` is `toxi_core::types::ToxiResponse`, a newtype over

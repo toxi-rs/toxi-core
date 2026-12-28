@@ -1,5 +1,9 @@
 # WebSocket
 
+Blocks that list signatures below are listings rather than examples: they
+are marked `ignore` so the build does not try to compile a declaration out
+of context. Everything else on this page is compiled by `cargo test`.
+
 Two halves, and only the second needs a feature.
 
 `WebSocketUpgrade`, the extractor that performs the handshake, is compiled
@@ -87,7 +91,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
 and `msg.is_close()` are the usual API. tokio-tungstenite is pinned at
 0.24.
 
-```rust,ignore
+```rust
 use toxi_core::{Router, WebSocketUpgrade};
 
 let mut router = Router::new();

@@ -189,12 +189,17 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// every `std::error::Error` converts into this one. So a handler written
 /// against a database library Toxi knows nothing about needs no conversion:
 ///
-/// ```rust,ignore
-/// use toxi::prelude::*;
+/// ```rust
+/// use toxi_core::{AnyResult, Response};
 ///
-/// async fn show(State(db): State<MyPool>) -> AnyResult<Response> {
-///     let row = some_orm::find(&db, 1).await?;   // not a Toxi error
-///     Ok(Response::json(row))
+/// #[derive(Debug, thiserror::Error)]
+/// #[error("the pool timed out")]
+/// struct PoolTimeout;
+///
+/// async fn show() -> AnyResult<Response> {
+///     // Not a Toxi error, and there is no `From` impl to write.
+///     let row: std::result::Result<&str, PoolTimeout> = Err(PoolTimeout);
+///     Ok(Response::json(row?))
 /// }
 /// ```
 ///
@@ -253,8 +258,8 @@ impl Error {
     ///
     /// # Example
     ///
-    /// ```rust,ignore
-    /// use toxi::prelude::*;
+    /// ```rust
+    /// use toxi_core::{Error, Response, Result};
     ///
     /// async fn handler() -> Result<Response> {
     ///     let data = std::fs::read_to_string("config.toml")
@@ -274,11 +279,24 @@ impl Error {
     /// For errors Toxi has no variant for, which is every error from a
     /// database library it does not ship:
     ///
-    /// ```rust,ignore
-    /// let row = orm::find(id).await.map_err(|e| match e {
-    ///     orm::Error::NotFound => Error::with_status(StatusCode::NOT_FOUND, e),
-    ///     other => Error::internal(other),
-    /// })?;
+    /// ```rust
+    /// use toxi_core::{Error, Response, Result, StatusCode};
+    ///
+    /// #[derive(Debug, thiserror::Error)]
+    /// enum OrmError {
+    ///     #[error("no such row")]
+    ///     NotFound,
+    ///     #[error("the pool timed out")]
+    ///     PoolTimeout,
+    /// }
+    ///
+    /// async fn show(found: std::result::Result<String, OrmError>) -> Result<Response> {
+    ///     let row = found.map_err(|e| match e {
+    ///         OrmError::NotFound => Error::with_status(StatusCode::NOT_FOUND, e),
+    ///         other => Error::internal(other),
+    ///     })?;
+    ///     Ok(Response::text(row))
+    /// }
     /// ```
     pub fn with_status<E: std::error::Error + Send + Sync + 'static>(
         status: http::StatusCode,

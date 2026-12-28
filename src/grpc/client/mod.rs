@@ -122,9 +122,16 @@ impl GrpcClient {
     /// advertised, because a gRPC call over `http/1.1` has nowhere to put
     /// its trailers.
     ///
-    /// ```rust,ignore
+    /// ```rust,no_run
+    /// use toxi_core::grpc::GrpcClient;
+    /// use toxi_core::tls::ClientTls;
+    ///
+    /// # fn example() -> toxi_core::Result<()> {
     /// let client = GrpcClient::new("catalog.internal:8443")?
     ///     .with_tls(ClientTls::new().private_roots_only().root_ca_pem("mesh-ca.pem")?)?;
+    /// # let _ = client;
+    /// # Ok(())
+    /// # }
     /// ```
     pub fn with_tls(mut self, tls: ClientTls) -> Result<Self> {
         self.tls = Some(tls);
