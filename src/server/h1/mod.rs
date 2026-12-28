@@ -227,6 +227,7 @@ where
         // written after the request has been consumed.
         let method = request.method().clone();
         let uri = request.uri().clone();
+        let cors_req = cors.map(|_| crate::server::adapter::CorsRequest::from_headers(request.headers()));
 
         let (status, mut headers, payload) = match service.call(request).await {
             Ok(response) => {
@@ -253,8 +254,8 @@ where
 
         // BodyAdapter adds these on hyper's path, which this one never
         // reaches, so `Server::with_cors` has to be honoured here too.
-        if let Some(cors) = cors {
-            cors.apply(&mut headers);
+        if let (Some(cors), Some(r)) = (cors, &cors_req) {
+            cors.apply(&mut headers, r);
         }
 
         let written = match payload {

@@ -307,11 +307,29 @@ async fn cors_headers_reach_an_http_1_1_response() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
-    let response = raw(addr, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+    let response = raw(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: x\r\nOrigin: https://example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .to_lowercase();
     assert!(
-        response.to_lowercase().contains("access-control-allow-origin"),
+        response.contains("access-control-allow-origin: https://example.com"),
         "no CORS header on an HTTP/1.1 response: {}",
         &response[..response.len().min(200)]
+    );
+    assert!(response.contains("vary: origin"), "no Vary: Origin: {response}");
+
+    // the codec path checks the origin too
+    let response = raw(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .to_lowercase();
+    assert!(
+        !response.contains("access-control-allow-origin"),
+        "an unlisted origin was allowed: {response}"
     );
 }
 

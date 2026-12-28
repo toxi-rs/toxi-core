@@ -54,6 +54,7 @@ which remains the full documentation hub.
 - Error responses are the same JSON over HTTP/1.1, HTTP/2 and HTTP/3.
 - `SecureServer` logs through `log` instead of printing.
 - `hyper-tungstenite` and `tungstenite` are no longer dependencies.
+- CORS matches the request's `Origin` against `allowed_origins`: a listed origin is sent back with `Vary: Origin`, any other origin gets no CORS headers, and several origins can be listed. With `credentials()` the origin is never `*`. `CorsConfig::allow_origin` with a specific origin removes the `"*"` that `permissive()` starts with.
 - The minimum supported Rust version is now 1.89.
 
 ### Fixed

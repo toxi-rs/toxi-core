@@ -4,7 +4,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use http::HeaderValue;
 use tower_service::Service;
 
 use crate::error::Error;
@@ -23,38 +22,7 @@ pub struct BodyAdapter<S> {
     peer: Option<crate::tls::PeerIdentity>,
 }
 
-/// CORS headers resolved once at configuration time.
-///
-/// Joining the method lists and parsing header values on every response
-/// costs several allocations per request for values that never change
-/// while the server runs.
-#[derive(Clone, Default)]
-pub(crate) struct ResolvedCors {
-    allow_origin: Option<HeaderValue>,
-    allow_methods: Option<HeaderValue>,
-    allow_headers: Option<HeaderValue>,
-    allow_credentials: bool,
-    max_age: Option<HeaderValue>,
-}
-
-impl ResolvedCors {
-    pub(crate) fn resolve(config: &CorsConfig) -> Self {
-        Self {
-            allow_origin: config
-                .allowed_origins
-                .first()
-                .and_then(|o| HeaderValue::from_str(o).ok()),
-            allow_methods: (!config.allowed_methods.is_empty())
-                .then(|| HeaderValue::from_str(&config.allowed_methods.join(", ")).ok())
-                .flatten(),
-            allow_headers: (!config.allowed_headers.is_empty())
-                .then(|| HeaderValue::from_str(&config.allowed_headers.join(", ")).ok())
-                .flatten(),
-            allow_credentials: config.allow_credentials,
-            max_age: HeaderValue::from_str(&config.max_age.to_string()).ok(),
-        }
-    }
-}
+pub(crate) use super::cors::{CorsRequest, ResolvedCors};
 
 impl<S> BodyAdapter<S> {
     /// Create a new `BodyAdapter` wrapping the given inner service.
@@ -95,39 +63,6 @@ impl<S> BodyAdapter<S> {
         self
     }
 
-    /// Add CORS headers to a hyper response
-    fn add_cors_to_response(&self, res: &mut hyper::Response<crate::types::BoxBody>) {
-        if let Some(cors) = &self.cors {
-            cors.apply(res.headers_mut());
-        }
-    }
-}
-
-/// Pre-resolved CORS headers shared across responses.
-impl ResolvedCors {
-    /// Insert the resolved headers. Clones are reference-counted header
-    /// values, so per-response cost stays constant and small.
-    pub(crate) fn apply(&self, headers: &mut http::HeaderMap) {
-        if let Some(origin) = &self.allow_origin {
-            headers.insert(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
-        }
-
-        if let Some(methods) = &self.allow_methods {
-            headers.insert(http::header::ACCESS_CONTROL_ALLOW_METHODS, methods.clone());
-        }
-
-        if let Some(header_list) = &self.allow_headers {
-            headers.insert(http::header::ACCESS_CONTROL_ALLOW_HEADERS, header_list.clone());
-        }
-
-        if self.allow_credentials {
-            headers.insert(http::header::ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
-        }
-
-        if let Some(max_age) = &self.max_age {
-            headers.insert(http::header::ACCESS_CONTROL_MAX_AGE, max_age.clone());
-        }
-    }
 }
 
 
@@ -175,16 +110,17 @@ where
         if let Some(peer) = &self.peer {
             req.extensions_mut().insert(peer.clone());
         }
-        let fut = self.inner.call(req);
         let cors = self.cors.clone();
+        let cors_req = cors.as_ref().map(|_| CorsRequest::from_headers(req.headers()));
+        let fut = self.inner.call(req);
 
         Box::pin(async move {
             match fut.await {
                 Ok(response) => {
                     let mut hyper_response: hyper::Response<crate::types::BoxBody> = response.into();
-                    // Add CORS headers to successful responses
-                    let adapter = BodyAdapter { inner: (), cors: cors.clone(), max_body_size: 0, body_idle: None, peer: None };
-                    adapter.add_cors_to_response(&mut hyper_response);
+                    if let (Some(cors), Some(r)) = (&cors, &cors_req) {
+                        cors.apply(hyper_response.headers_mut(), r);
+                    }
                     Ok(hyper_response)
                 },
                 Err(error) => {
@@ -195,8 +131,9 @@ where
                     // codec answered JSON for the same handler.
                     let mut error_response: hyper::Response<crate::types::BoxBody> =
                         ToxiResponse::from(error).into();
-                    let adapter = BodyAdapter { inner: (), cors, max_body_size: 0, body_idle: None, peer: None };
-                    adapter.add_cors_to_response(&mut error_response);
+                    if let (Some(cors), Some(r)) = (&cors, &cors_req) {
+                        cors.apply(error_response.headers_mut(), r);
+                    }
                     Ok(error_response)
                 }
             }

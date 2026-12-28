@@ -115,6 +115,7 @@ pub(crate) mod accept;
 #[cfg(feature = "h1")]
 mod h1;
 pub(crate) mod adapter;
+mod cors;
 mod bound;
 #[cfg(any(feature = "serverless", feature = "idle-exit"))]
 pub(crate) mod held;

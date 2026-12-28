@@ -214,6 +214,22 @@ common methods and any header, without credentials, with a one hour max
 age. `CorsConfig::restrictive()` starts with no origins, `GET` and `POST`,
 and only `Content-Type`.
 
+Each response is matched against the request's `Origin`:
+
+- A listed origin is sent back in `Access-Control-Allow-Origin`, with
+  `Vary: Origin` so caches keep one copy per origin. List as many as you
+  need.
+- An origin that is not listed gets no CORS headers at all, and the
+  browser refuses the response.
+- `"*"` in the list allows every origin and is sent as `*`. With
+  `credentials()` the request's own origin is sent instead, because
+  browsers reject `*` alongside credentials. `"*"` in the methods or
+  headers lists works the same way: with credentials, the preflight's
+  requested methods or headers are sent back.
+- `allow_origin` with a specific origin removes the `"*"` that `default()`
+  and `permissive()` start with, so the example above allows only
+  `https://app.example.com`.
+
 ## API versioning
 
 `VersionedRouter::new(default_version)` holds one `Router` per `ApiVersion`.
