@@ -103,11 +103,10 @@ pub fn default_max_connections(soft: u64, workers: usize) -> usize {
 /// This is the figure to hand a cap that the workers share. Handing them
 /// the per-worker one instead caps the whole process at one worker's share.
 pub fn default_total_connections(soft: u64) -> usize {
-    // Settled once. Memory available now is a reading, not a property,
-    // and a server whose ceiling moves between two calls is worse than
-    // one whose ceiling is slightly stale.
-    static SETTLED: OnceLock<usize> = OnceLock::new();
-    *SETTLED.get_or_init(|| connection_budget(soft, available_memory()))
+    // Memory is read once so the ceiling doesn't move between calls.
+    // The descriptor limit is the caller's, so it isn't cached with it.
+    static MEMORY: OnceLock<Option<u64>> = OnceLock::new();
+    connection_budget(soft, *MEMORY.get_or_init(available_memory))
 }
 
 /// The cap, from the two things that actually bound it.
