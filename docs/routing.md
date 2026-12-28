@@ -1,9 +1,5 @@
 # Routing and extractors
 
-Blocks that list signatures below are listings rather than examples: they
-are marked `ignore` so the build does not try to compile a declaration out
-of context. Everything else on this page is compiled by `cargo test`.
-
 ## Registering routes
 
 ```rust
@@ -20,67 +16,45 @@ router.patch("/posts/:id", show);
 router.delete("/posts/:id", show);
 ```
 
-Each takes `(&mut self, path: &str, handler: H)` where `H: Handler<Args>`
-and `Args: Send + Sync + 'static`. `get`, `post`, `put`, `delete` and
-`patch` are the whole set.
+The methods are `get`, `post`, `put`, `patch` and `delete`.
 
-There is no `head` and no `options`. A `HEAD` request resolves to the `GET`
-handler for the same path and the codec writes the head without the body,
-keeping the handler's own `content-length` if it set one. An `OPTIONS` with
-no handler of its own is treated as a CORS preflight.
+A `HEAD` request runs the `GET` handler and sends only the headers. An
+`OPTIONS` request with no handler of its own is answered as a CORS
+preflight.
 
-## Patterns
+## Path patterns
 
 | Pattern | Matches |
 | --- | --- |
 | `/users` | exactly that path |
-| `/users/:id` | one non-empty segment, captured as `id` |
-| `/static/*path` | the whole remainder, slashes included, captured as `path` |
+| `/users/:id` | one segment, captured as `id` |
+| `/static/*path` | the rest of the path, slashes included, captured as `path` |
 | `/static/*` | the same, captured as `*` |
 
-The tree prefers a literal segment, then a `:param`, then a `*` catch-all,
-and backtracks when the more specific branch dead-ends. Registration order
-does not come into it, so `/users/me` is reachable whether or not
-`/users/:id` was registered first. Registering the same method and path
-twice keeps the last one.
+Static segments win over `:param`, and `:param` wins over `*`, whatever
+order you register them in. Registering the same method and path twice
+keeps the last one. Different routes can use different names at the same
+position, such as `/users/:id` and `/users/:user_id/posts`.
 
-Two patterns may name the same position differently: `/users/:id` and
-`/users/:user_id/posts` coexist, because the names live on the route rather
-than on the node.
+A bad pattern (a `*` that is not last, or a `:` with no name) panics when
+you register it, so you find out at startup.
 
-A malformed pattern panics at registration, which is startup rather than
-anything a request can reach: a `*` that is not the last segment, or a `:`
-with no name after it.
+## When nothing matches
 
-## Misses
-
-| Situation | Result |
+| Situation | Response |
 | --- | --- |
-| no such path | `Error::NotFound`, 404 |
-| path exists under another method | `Error::MethodNotAllowed`, 405 |
-| `OPTIONS` with no handler | bare 204, CORS headers added by the server |
-
-The 405 message names the methods that would have worked, and lists `HEAD`
-whenever `GET` is registered.
+| no such path | 404 |
+| path exists under another method | 405, listing the allowed methods |
+| `OPTIONS` with no handler | 204 with CORS headers |
 
 ## Handlers
 
-A handler is an async function taking up to twelve extractors. It may return
-a bare `Response`, or `Result<Response, E>` for any `E: Into<Error>`. The
-trait behind that is `IntoHandlerResult`, and it is public, so a type can
-opt in:
+A handler is an async function taking up to twelve extractors. It returns a
+`Response`, or `Result<Response, E>` for any `E: Into<Error>`.
+`Result<Response>` means `Result<Response, Error>`. `AnyResult<Response>`
+accepts any error type; see [errors.md](errors.md).
 
-```rust,ignore
-pub trait IntoHandlerResult {
-    fn into_handler_result(self) -> Result<ToxiResponse>;
-}
-```
-
-`Result<Response>` is the common spelling and means `Result<Response, Error>`.
-`AnyResult<Response>` accepts any error at all; see `docs/errors.md`.
-
-Taking the whole request instead of extractors works too, as a handler of
-one argument typed `Request`:
+To work with the whole request, take a single `Request` argument:
 
 ```rust
 use toxi_core::{Request, Response, Result, Router};
@@ -95,53 +69,39 @@ let mut router = Router::new();
 router.post("/echo", raw);
 ```
 
-`RequestExt` adds `body_string`, `body_bytes` and `json::<T>()`. These
-collect the whole body and are not governed by `with_body_limit`, which the
-extractors are.
+`RequestExt` adds `body_string`, `body_bytes` and `json::<T>()`. These read
+the whole body and do not apply the server's body size limit; the
+extractors do.
 
-Past twelve extractors, bundle some of them into one type that implements
-`FromRequest` and take that. The arity limit is a set of macro-generated
-impls and cannot be extended from outside the crate: the impl has an
-uncovered type parameter in the self position, so the orphan rule refuses it
-anywhere else.
+If you need more than twelve extractors, group some into one type that
+implements `FromRequest`.
 
-`handler_fn(f)` is an identity function with the handler bounds attached, for
-turning an unhelpful trait-bound error into a clear one at the point of the
-function rather than the point of registration.
+If the compiler gives a confusing trait error when registering a handler,
+wrap it in `handler_fn(f)` to get the error at the function instead.
 
 ## Extractors
 
-Each one implements:
+Extractors run in the order you declare them, so only one of them may read
+the body.
 
-```rust,ignore
-pub trait FromRequest: Sized {
-    fn from_request(req: &mut ToxiRequest) -> impl Future<Output = Result<Self>> + Send;
-}
-```
-
-They run in the order declared, so only one of them may read the body.
-
-| Extractor | Signature | Source | Failure |
-| --- | --- | --- | --- |
-| `Path<T>` | `pub struct Path<T>(pub T)` | captured segments | 400 |
-| `Query<T>` | `pub struct Query<T>(pub T)` | query string | 400 |
-| `Json<T>` | `pub struct Json<T>(pub T)` | body | 400, 413 |
-| `Form<T>` | `pub struct Form<T>(pub T)` | body | 400, 413 |
-| `RawBody<T>` | `pub struct RawBody<T>(pub T)` | body | 400, 413 |
-| `Cookies` | `pub struct Cookies { .. }` | `Cookie` header | never |
-| `State<T>` | `pub struct State<T>(pub T)` | router state | 500 |
-| `Trace` | `pub struct Trace(pub TraceContext)` | `traceparent` | never |
-| `PathParams` | `pub struct PathParams(pub Params)` | request extensions | n/a |
-| `WebSocketUpgrade` | see `docs/websocket.md` | upgrade headers | 400 |
-| `Multipart` | see `docs/multipart.md` | body | 400 |
-
-`T` is `DeserializeOwned + Send` for the four that deserialize.
+| Extractor | Reads | Fails with |
+| --- | --- | --- |
+| `Path<T>` | path parameters | 400 |
+| `Query<T>` | query string | 400 |
+| `Json<T>` | JSON body | 400, 413 |
+| `Form<T>` | URL-encoded form body | 400, 413 |
+| `RawBody<T>` | raw body as `Bytes`, `Vec<u8>` or `String` | 400, 413 |
+| `Cookies` | `Cookie` header | never fails |
+| `State<T>` | shared state on the router | 500 if not registered |
+| `Trace` | W3C `traceparent` header | never fails |
+| `PathParams` | all path parameters as a map | never fails |
+| `WebSocketUpgrade` | upgrade headers, see [websocket.md](websocket.md) | 400 |
+| `Multipart` | multipart body, see [multipart.md](multipart.md) | 400 |
 
 ### Path
 
-Captured segments are strings and stay strings until a handler asks for a
-type, so `/docs/3.2` read as `Path<String>` is `"3.2"` and not a number. A
-single-parameter route deserializes into a bare scalar:
+A route with one parameter can extract a plain value. A route with several
+extracts into a struct:
 
 ```rust
 use toxi_core::{Path, Response, Result};
@@ -159,50 +119,31 @@ async fn two(Path(p): Path<Two>) -> Result<Response> {
 }
 ```
 
-A scalar against a route that captured a different number of parameters
-fails with a message saying so. A route that captured nothing at all gives
-`Error::BadRequest("No path parameters found")`, because the extension is
-only inserted when there is something in it.
-
-`PathParams` is the raw map, a `Params` of name and value pairs in the order
-the pattern declares them. `Params::get` returns a `ParamValue`, which
-derefs to `str`, has `get()` and `parse::<T>()`, and keeps an `as_str()`
-returning `Option` that is always `Some`.
+`PathParams` gives you the raw parameters in pattern order. `Params::get`
+returns a `ParamValue`, which works like a `&str` and has `parse::<T>()`.
 
 ### Query
 
-`serde_urlencoded::from_str` over `uri().query()`, with an absent query
-string treated as empty. A struct of optional fields therefore extracts
-successfully from a request with no query at all.
+A missing query string counts as empty, so a struct of `Option` fields
+always extracts.
 
 ### Json and Form
 
-Both read the body through the same path, which counts bytes as they stream
-rather than collecting first. A declared `Content-Length` over
-`with_body_limit` is refused before a byte is read; a chunked body that
-declares no length is held to the same limit as it arrives. Either is a
-`PayloadTooLarge`, 413.
-
-A body that stops arriving for longer than `with_body_idle_timeout` is a
-`BadRequest`. The window is between bytes, not in total, so an upload that
-keeps arriving is never cut off.
-
-`Form<T>` additionally requires a content type starting
+The body size limit is set with `Server::with_body_limit`. A larger body
+gets 413. A body that stalls longer than `with_body_idle_timeout` between
+bytes gets 400. `Form<T>` also requires the content type
 `application/x-www-form-urlencoded`.
 
 ### RawBody
 
-`RawBody<Bytes>` hands the body over without copying it. `RawBody<Vec<u8>>`
-copies. `RawBody<String>` validates UTF-8 and fails with a 500 if it is not
-valid, which is worth knowing when the endpoint takes arbitrary bytes.
+`RawBody<Bytes>` hands over the body without copying. `RawBody<Vec<u8>>`
+copies it. `RawBody<String>` requires valid UTF-8 and returns 500 if it is
+not.
 
 ### State
 
-`State<T>` needs `T: Clone + Send + Sync + 'static`. It looks in the
-request's own extensions first, then in the router's. The router's are fixed
-before the first request and read without a lock, and a router that was
-never given state skips the per-request insert entirely. A type that was
-never registered is a 500 naming the type.
+`State<T>` needs `T: Clone + Send + Sync + 'static`. Register one value per
+type with `with_state`:
 
 ```rust
 use std::sync::Arc;
@@ -220,7 +161,7 @@ router.with_state(App { name: "shop".into() });
 router.get("/", show);
 ```
 
-### Writing one
+### Writing your own
 
 ```rust
 use toxi_core::{Error, FromRequest, Request, Response, Result, Router};
@@ -245,19 +186,16 @@ let mut router = Router::new();
 router.get("/", show);
 ```
 
-## State, layers and CORS
+## Middleware layers
 
-`Router::with_state(&mut self, state: T)` stores one value per type.
+`Router::layer(layer)` applies a `tower::Layer` to every route registered
+after the call. `with_layer` is an alias. Layers that change the response
+body type, such as compression from `tower-http`, go around the whole router
+with `ServiceBuilder` instead.
 
-`Router::layer(self, layer: L) -> Self` takes a `tower::Layer<EndpointService>`
-whose `Service` is an `Endpoint`, and applies it to every route registered
-after the call. `with_layer` is the same thing under another name. A layer
-that changes the response body type cannot be an `Endpoint`, so
-`tower-http`'s compression goes around the whole router with
-`ServiceBuilder` instead.
+## CORS
 
-CORS belongs on the server rather than the router, because the server is
-where it also reaches error responses:
+Set CORS on the server so it also applies to error responses:
 
 ```rust
 use toxi_core::{CorsConfig, Router, Server};
@@ -271,26 +209,24 @@ let server = Server::new(Router::new()).with_cors(
 );
 ```
 
-`CorsConfig::default()` and `CorsConfig::permissive()` are the same thing:
-`*` origins, the six common methods, `*` headers, no credentials, a 3600
-second max age. `CorsConfig::restrictive()` starts with no origins at all,
-`GET` and `POST`, and `Content-Type`. The fields are public, so a config can
-also be written out rather than built.
+`CorsConfig::default()` (same as `permissive()`) allows any origin, the six
+common methods and any header, without credentials, with a one hour max
+age. `CorsConfig::restrictive()` starts with no origins, `GET` and `POST`,
+and only `Content-Type`.
 
-## Versioning
+## API versioning
 
-`VersionedRouter::new(default_version)` holds a `Router` per `ApiVersion`,
-added with `version(&mut self, version, router)` and read back with
-`get_router(&self, version) -> Option<&Router>`. `extract_version(&self,
-req)` reads the version from the first path segment beginning `v`, then
-from an `Accept` header containing `;version=`, then from a `version` query
-parameter, falling back to the default. `ApiVersion` is `V1`, `V2`, `V3` or
-`Custom(u8)`, and `ApiVersion::from_str` accepts `"v1"` or `"1"`.
+`VersionedRouter::new(default_version)` holds one `Router` per `ApiVersion`.
+Add one with `version(version, router)` and look it up with
+`get_router(version)`. `extract_version(req)` finds the version in the
+first path segment (`/v2/...`), then an `Accept` header with `;version=`,
+then a `version` query parameter, and falls back to the default.
+`ApiVersion` is `V1`, `V2`, `V3` or `Custom(u8)`.
 
-It is a holder, not a service: it does not implement `tower::Service`, so
-dispatch is the application's, through `extract_version` and `get_router`.
+`VersionedRouter` does not dispatch requests itself; call
+`extract_version` and `get_router` from your own handler.
 
-`DeprecationMiddleware::new(versions)`, with an optional
-`with_sunset_date(date)`, adds `Deprecation: true`, `Sunset` and a `Link`
-pointing at `/api/docs` to a response whose version is in the list. It is
-applied by calling `add_headers(version, &mut response)`.
+`DeprecationMiddleware::new(versions)` with an optional
+`with_sunset_date(date)` adds `Deprecation`, `Sunset` and `Link` headers to
+responses for the listed versions. Call `add_headers(version, &mut
+response)` to apply them.

@@ -1,66 +1,17 @@
 # gRPC
 
-Blocks that list signatures below are listings rather than examples: they
-are marked `ignore` so the build does not try to compile a declaration out
-of context. Everything else on this page is compiled by `cargo test`.
+Needs the `grpc` feature. Serve and call gRPC services on Toxi's own HTTP/2,
+with all four call shapes, server reflection and the standard health
+service. Messages are `prost` types.
 
-Behind the `grpc` feature. Framing, status trailers, all four call shapes
-on both halves, server reflection and the health service, over the HTTP/2
-the server already serves. It pulls in `prost`, hyper's client half and the
-Mozilla root set, and nothing else. No tonic.
-
-A gRPC server needs h2, so the listener has to be
-`HttpVersion::Auto` for h2c or a `SecureServer` for h2 over TLS.
-
-```rust,ignore
-pub use client::{GrpcClient, GrpcSink, GrpcStatus};
-pub use context::{GrpcContext, PROPAGATED};
-pub use frames::GrpcStream;
-pub use reflection::ServerReflection;
-pub use stream::{bidi_stream, client_stream, server_stream};
-pub use crate::deadline::{encode_timeout, parse_timeout};
-```
-
-`DEADLINE_HEADER` and `remaining_from_headers` are not re-exported here;
-they are `toxi_core::deadline::*`.
+gRPC needs HTTP/2, so serve it with `HttpVersion::Auto` (plain HTTP/2) or
+with a `SecureServer` (HTTP/2 over TLS).
 
 ## Serving
 
-Each helper turns a function into something `router.post` takes. The route
-is the gRPC method path.
-
-```rust,ignore
-pub fn unary<Req, Res, F, Fut>(f: F) -> impl Fn(ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>> + Clone + Send + Sync + 'static
-where
-    Req: prost::Message + Default + 'static,
-    Res: prost::Message + 'static,
-    F: Fn(Req) -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = Result<Res>> + Send + 'static;
-
-pub fn unary_ctx<Req, Res, F, Fut>(f: F) -> ...
-where F: Fn(GrpcContext, Req) -> Fut + Clone + Send + Sync + 'static;
-
-pub fn server_stream<Req, Res, F, S>(f: F) -> ...
-where
-    F: Fn(GrpcContext, Req) -> S + Clone + Send + Sync + 'static,
-    S: Stream<Item = Result<Res>> + Send + 'static;
-
-pub fn client_stream<Req, Res, F, Fut>(f: F) -> ...
-where
-    Req: prost::Message + Default + Send + 'static,
-    F: Fn(GrpcContext, GrpcStream<Req>) -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = Result<Res>> + Send + 'static;
-
-pub fn bidi_stream<Req, Res, F, S>(f: F) -> ...
-where
-    Req: prost::Message + Default + Send + 'static,
-    F: Fn(GrpcContext, GrpcStream<Req>) -> S + Clone + Send + Sync + 'static,
-    S: Stream<Item = Result<Res>> + Send + 'static;
-```
-
-`unary` is `unary_ctx` with the context dropped. The two streaming
-producers return a `Stream`, not a future, so their closure bodies are not
-`async`.
+Wrap a function with `grpc::unary`, `unary_ctx`, `server_stream`,
+`client_stream` or `bidi_stream`, and register it with `router.post` at the
+gRPC method path:
 
 ```rust
 use futures_util::StreamExt;
@@ -120,22 +71,15 @@ router.post(
 );
 ```
 
-Write `Result::Ok(..)` rather than a bare `Ok(..)` so inference pins the
-error type.
+Write `Result::Ok(..)` rather than `Ok(..)` so the compiler knows the error
+type. `unary` is `unary_ctx` without the context. The streaming handlers
+return a `Stream`, so their closures are not `async`.
 
-A bidi handler's reply stream is polled immediately, with no coupling to
-the request half, so a reply can go out while the caller is still sending.
+### Errors and status codes
 
-### What the caller sees
+A handler error becomes a gRPC status:
 
-A request whose `content-type` does not start `application/grpc` gets HTTP
-415 with an empty body, before anything is decoded. That is what a browser
-gets when it GETs a gRPC path.
-
-Everything else is HTTP 200, because gRPC puts failure in the trailers. A
-message that will not decode is `grpc-status: 3`. A handler error maps:
-
-| Handler returns | `grpc-status` | `grpc-message` |
+| Handler returns | `grpc-status` | Message sent |
 | --- | --- | --- |
 | `Error::NotFound(m)` | 5 | `m` |
 | `Error::BadRequest(m)` | 3 | `m` |
@@ -144,95 +88,27 @@ message that will not decode is `grpc-status: 3`. A handler error maps:
 | `Error::Forbidden(_)` | 7 | `permission denied` |
 | anything else | 13 | `internal error` |
 
-The last three discard the error's own text deliberately, so an internal
-failure cannot carry process internals to the caller. The real text goes
-to `log::error!`. `grpc-message` is percent-escaped on the way out and
-unescaped on the way in.
+For the last three the original message is logged, not sent. A request
+that is not `application/grpc` gets HTTP 415. A message that fails to
+decode gets status 3. A stream that fails partway reports the error after
+the messages already sent.
 
-A stream that fails partway says so in the trailers, behind the messages
-that did go out, so a truncated stream is not read as a short but complete
-one.
+To build replies by hand, use `grpc::reply(&msg)` and
+`grpc::status(code, message)`; `grpc::code` has the status constants.
+Messages are limited to 4 MiB (`grpc::MAX_MESSAGE`), and compression is not
+supported.
 
 ### Deadlines
 
-A handler is bounded by the deadline the call carried in `grpc-timeout`. No
-header means no bound.
-
-For `unary`, `unary_ctx` and `client_stream`, the whole decode and handler
-future is wrapped: on expiry the handler future is dropped and the reply is
-`grpc-status: 4`, `grpc-message: deadline exceeded`. For `server_stream`
-and `bidi_stream`, each pull on the handler's stream is wrapped against the
-same absolute instant, so whatever already went out stands and the trailers
-carry status 4.
-
-On the client side, running out of the deadline before anything comes back
-is a local `Error::ServiceUnavailable` naming the authority, path and
-duration, not a status 4.
-
-### Framing primitives
-
-For a handler that wants the framing itself.
-
-```rust,ignore
-pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
-
-pub async fn decode<T: prost::Message + Default>(req: ToxiRequest) -> Result<T>;
-pub fn decode_frame<T: prost::Message + Default>(buf: &[u8]) -> Result<T>;
-pub fn encode_frame<T: prost::Message>(msg: &T) -> Bytes;
-pub fn reply<T: prost::Message>(msg: &T) -> ToxiResponse;
-pub fn status(code: u16, message: &str) -> ToxiResponse;
-```
-
-`code` holds the ones a server actually returns, as `u16`: `OK` 0,
-`CANCELLED` 1, `INVALID_ARGUMENT` 3, `DEADLINE_EXCEEDED` 4, `NOT_FOUND` 5,
-`PERMISSION_DENIED` 7, `RESOURCE_EXHAUSTED` 8, `UNIMPLEMENTED` 12,
-`INTERNAL` 13, `UNAVAILABLE` 14, `UNAUTHENTICATED` 16.
-
-`MAX_MESSAGE` is 4 MiB and is checked against the declared length before
-anything is allocated. A frame is refused when it is shorter than five
-bytes, carries a non-zero compression flag (nothing here negotiates an
-encoding), declares more than `MAX_MESSAGE`, or is shorter than it
-declares. Bytes past the declared length are ignored.
-
-`decode` collects the whole body and decodes the first message, so a body
-carrying two yields only the first.
+If the call carries a `grpc-timeout`, the handler is stopped when it runs
+out and the caller gets status 4 (`DEADLINE_EXCEEDED`). For streams,
+messages already sent stay sent.
 
 ## Calling
 
-```rust,ignore
-impl GrpcClient {
-    pub fn new(authority: impl AsRef<str>) -> Result<Self>;
-    pub fn with_tls(self, tls: ClientTls) -> Result<Self>;
-    pub fn server_name(self, name: impl Into<String>) -> Result<Self>;
-    pub fn is_tls(&self) -> bool;
-    pub fn timeout(self, timeout: Duration) -> Self;          // default 10 s
-    pub fn stream_timeout(self, timeout: Duration) -> Self;   // default none
-    pub fn authority(&self) -> &str;
-
-    pub async fn unary<Req, Res>(&self, path: &str, msg: &Req) -> Result<Res>;
-    pub async fn unary_with<Req, Res>(&self, path: &str, msg: &Req, metadata: &HeaderMap) -> Result<Res>;
-    pub async fn server_stream<Req, Res>(&self, path: &str, msg: &Req) -> Result<GrpcStream<Res>>;
-    pub async fn server_stream_with<Req, Res>(&self, path: &str, msg: &Req, metadata: &HeaderMap) -> Result<GrpcStream<Res>>;
-    pub async fn bidi<Req, Res>(&self, path: &str) -> Result<(GrpcSink<Req>, GrpcStream<Res>)>;
-    pub async fn bidi_with<Req, Res>(&self, path: &str, metadata: &HeaderMap) -> Result<(GrpcSink<Req>, GrpcStream<Res>)>;
-    pub async fn health_check(&self, service: &str) -> Result<ServingStatus>;
-}
-```
-
-`Req: prost::Message`, `Res: prost::Message + Default`, plus `Send +
-'static` on `Res` for the streaming shapes.
-
-`new` takes `https://host` for TLS with a default port of 443,
-`http://host` or a bare `host:port` for cleartext h2 with a default of 80.
-It trims whitespace and a trailing slash, and handles IPv6 literals. The
-connection is opened lazily, cached and reused while it is live.
-
-**There is no `client_stream` method.** A client-streaming call is `bidi`,
-send everything, `finish()` the sink, then read the single reply. The
-client deliberately does not wait for the response head before handing back
-the sink, because a client-streaming callee only answers once it has read
-everything, and a caller that could not send until the answer arrived would
-be waiting for itself.
+`GrpcClient::new` takes `https://host` (TLS, port 443 by default),
+`http://host` or `host:port` (plain HTTP/2). The connection opens on first
+use and is reused.
 
 ```rust
 use toxi_core::grpc::GrpcClient;
@@ -283,108 +159,40 @@ async fn call(client: &GrpcClient, ask: Ask, asks: Vec<Ask>) -> Result<()> {
 }
 ```
 
-`GrpcSink::send` takes `&self`, so the sink does not need to be `mut`, and
-it applies backpressure by awaiting when the callee is behind.
-`finish(self)` exists to move and drop the sink, which is what closes the
-request stream. The returned `GrpcStream` does need `mut`.
+There is no separate client-streaming method: use `bidi`, send every
+message, call `finish()`, then read the one reply. `GrpcSink::send` waits
+when the server is behind. `GrpcStream` has `next()`, `collect_all()` and
+implements `Stream`.
 
-`GrpcStream<T>` has an inherent `next()` and also implements `Stream`, so
-`futures_util::StreamExt` combinators work on it. `collect_all()` consumes
-it and short-circuits on the first error. A client-side stream ends in an
-error when the trailers carried a non-OK status, when there were no
-trailers at all, or when the body stopped mid-message.
+Each method has a `_with` variant (`unary_with`, `server_stream_with`,
+`bidi_with`) that takes extra metadata headers.
 
-### Status back out
+| Setting | Default |
+| --- | --- |
+| `timeout(d)` | 10 s per unary call, and to start a stream |
+| `stream_timeout(d)` | none, so long-lived streams stay open |
+| `with_tls(ClientTls)` | public roots for `https://` |
+| `server_name(name)` | host from the address; sets SNI and the name checked on the certificate |
 
-```rust,ignore
-pub struct GrpcStatus { pub code: u16, pub message: String }
-```
+A non-OK status comes back as an `Error`:
 
 | `grpc-status` | `Error` |
 | --- | --- |
-| 3 `INVALID_ARGUMENT` | `BadRequest` |
-| 5 `NOT_FOUND` | `NotFound` |
-| 7 `PERMISSION_DENIED` | `Forbidden` |
-| 8 `RESOURCE_EXHAUSTED` | `RateLimited` |
-| 14 `UNAVAILABLE` | `ServiceUnavailable` |
-| 4 `DEADLINE_EXCEEDED` | `ServiceUnavailable` |
-| 16 `UNAUTHENTICATED` | `Unauthorized` |
-| anything else | `InternalServerError`, with the code in the message |
+| 3 | `BadRequest` |
+| 4, 14 | `ServiceUnavailable` |
+| 5 | `NotFound` |
+| 7 | `Forbidden` |
+| 8 | `RateLimited` |
+| 16 | `Unauthorized` |
+| anything else | `InternalServerError` |
 
-4 is `ServiceUnavailable` rather than a variant of its own because it means
-the dependency was too slow, not that this process broke.
+## Passing context to the next call
 
-Note the asymmetry with the server table above: a handler's
-`Error::Unauthorized("no such token")` becomes status 16 with the message
-`unauthenticated`, and the caller turns that back into
-`Error::Unauthorized("unauthenticated")`. The original text does not
-travel, which is the point.
-
-### TLS
-
-`with_tls(ClientTls)` takes a private CA or a client certificate for mTLS,
-from the same rustls stack the server and the HTTP client use, so a binary
-that serves gRPC and calls gRPC carries one TLS implementation.
-
-The client offers exactly one ALPN protocol, `h2`. A call that negotiated
-`http/1.1` would have nowhere to put its trailers, so a peer that does not
-agree on h2 is refused at the handshake rather than answering a POST whose
-status never arrives.
-
-`server_name` sets the SNI and the name the certificate is checked
-against, for connecting to a pod by address while the certificate names the
-service. Without it, the host part of the authority is used, with IPv6
-brackets stripped. Both `with_tls` and `server_name` discard any open
-connection, since it was handshaken under the old settings.
-
-### Headers
-
-The client always sends `content-type: application/grpc`, `te: trailers`,
-`grpc-accept-encoding: identity`, plus `grpc-timeout` when there is a
-deadline, and mints a `traceparent` when there is none. Caller metadata is
-appended except for the reserved names `content-type`, `te`,
-`grpc-encoding`, `grpc-accept-encoding` and `grpc-timeout`, the last of
-which is forwarded when no deadline was computed.
-
-`unary_with` takes the shorter of its own timeout and any deadline
-inherited through the metadata, so a deadline only ever tightens as it
-travels and no hop can extend one set in front of it.
-
-`stream_timeout` is deliberately not defaulted to the unary ten seconds,
-because a watch stream is often open for hours. The unary timeout still
-bounds getting the stream started.
-
-## GrpcContext
-
-```rust,ignore
-pub const PROPAGATED: &[&str] =
-    &["x-request-id", "x-correlation-id", "traceparent", "tracestate", "baggage"];
-
-impl GrpcContext {
-    pub fn from_headers(headers: &HeaderMap) -> Self;
-    pub fn from_request<B>(req: &http::Request<B>) -> Self;
-    pub fn with_timeout(timeout: Duration) -> Self;
-    pub fn empty() -> Self;
-    pub fn metadata(&self) -> &HeaderMap;
-    pub fn get(&self, name: &str) -> Option<&str>;
-    pub fn trace(&self) -> &TraceContext;
-    pub fn deadline(&self) -> Option<Instant>;
-    pub fn remaining(&self) -> Option<Duration>;
-    pub fn expired(&self) -> bool;
-    pub fn outgoing(&self) -> HeaderMap;
-}
-```
-
-`from_headers` turns the relative `grpc-timeout` into an absolute `Instant`
-and keeps the whole inbound header map, `authorization` included.
-`from_request` is generic over the body type, so an HTTP gateway in front
-of a gRPC service can build one from the request it is serving.
-`with_timeout` starts a fresh deadline and a fresh trace at the edge of a
-mesh.
-
-`outgoing()` is the filter: only the five `PROPAGATED` names cross, with a
-re-encoded `grpc-timeout` holding what is left and a `traceparent` carrying
-this hop's own span id. That is what a handler hands to the next call:
+`GrpcContext` holds the incoming metadata, the deadline and the trace.
+`ctx.outgoing()` returns the headers to send on your next call: the time
+left on the deadline, the trace, and `x-request-id`, `x-correlation-id`,
+`tracestate` and `baggage` if present. Other headers, such as
+`authorization`, are not forwarded.
 
 ```rust
 use std::sync::Arc;
@@ -409,29 +217,20 @@ grpc::unary_ctx(move |ctx: GrpcContext, req: Ask| {
 # }
 ```
 
-`remaining()` saturates at zero rather than going negative, and `expired()`
-is false when there is no deadline at all.
+`ctx.remaining()` and `ctx.expired()` tell you how much time is left.
+`GrpcContext::with_timeout(d)` starts a new deadline, and
+`GrpcContext::from_request(&req)` builds one from an HTTP request in a
+gateway. The client always uses the shorter of its own timeout and the
+deadline it was given.
 
 ## Server reflection
 
-`grpcurl` against a server with no reflection answers "server does not
-support the reflection API", and every call has to name the method path by
-hand and carry the `.proto` with it.
+Reflection lets tools like `grpcurl` list and describe your services
+without the `.proto` files. Generate a descriptor set with `protoc` and
+register the handler at both paths (some clients still use `v1alpha`).
 
-```rust,ignore
-pub const INFO: &str = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
-pub const INFO_V1ALPHA: &str = "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo";
-
-impl ServerReflection {
-    pub fn from_descriptor_set(bytes: &[u8]) -> Result<Self>;
-    pub fn services(&self) -> Vec<String>;
-    pub fn handler(&self) -> impl Fn(ToxiRequest) -> ... + Clone + Send + Sync + 'static;
-}
-```
-
-This one stays `ignore`, because it needs a `shop.pb` that only `protoc`
-can write and there is nothing in the repository for the build to compile
-it against.
+The example is `ignore` because it needs a `shop.pb` file generated by
+`protoc`.
 
 ```rust,ignore
 // protoc --include_imports --descriptor_set_out=shop.pb shop.proto
@@ -442,52 +241,9 @@ router.post(reflection::INFO, reflection.handler());
 router.post(reflection::INFO_V1ALPHA, reflection.handler());
 ```
 
-Register both paths: the older `v1alpha` package name is what some clients
-still ask for.
+`--include_imports` is required. Extensions are not reflected.
 
-With it registered, `grpcurl 127.0.0.1:18080 list` prints the services and
-`describe` prints each method with its streaming markers, over cleartext
-and over TLS, with nothing but the address.
-
-Descriptors are handed back byte for byte as `protoc` wrote them, never
-decoded and re-encoded, because re-encoding drops any field this crate does
-not model and hands the client a descriptor its author never compiled. A
-file comes back with everything it imports, transitively, so a client is
-not sent back for each one, which is why `--include_imports` is required.
-
-The handler is a `bidi_stream`, so one HTTP/2 stream answers many requests
-in order.
-
-Extensions are not reflected. `FileContainingExtension` and
-`AllExtensionNumbersOfType` answer with an `ErrorResponse` carrying
-`UNIMPLEMENTED`, inside a call whose own `grpc-status` is 0.
-`ExtensionNumberResponse` is therefore never produced, although the type
-exists. An unknown file or symbol answers `ErrorResponse` with code 5, and
-an empty request with code 5 and "empty reflection request".
-
-`from_descriptor_set` refuses a truncated or garbage set, an unknown
-protobuf wire type, a file with no name, and a set with no files at all.
-
-## Health
-
-```rust,ignore
-pub const CHECK: &str = "/grpc.health.v1.Health/Check";
-
-pub enum ServingStatus { Unknown = 0, Serving = 1, NotServing = 2, ServiceUnknown = 3 }
-impl ServingStatus { pub fn is_serving(self) -> bool; }
-
-impl HealthRegistry {
-    pub fn new() -> Self;
-    pub fn set_serving(&self, service: &str);
-    pub fn set_not_serving(&self, service: &str);
-    pub fn set(&self, service: &str, status: ServingStatus);
-    pub fn set_all_not_serving(&self);
-    pub fn status(&self, service: &str) -> ServingStatus;
-    pub fn handler(&self) -> impl Fn(ToxiRequest) -> ... + Clone + Send + Sync + 'static;
-}
-```
-
-`Check` only; there is no `Watch`.
+## Health checks
 
 ```rust
 use toxi_core::grpc::health::{self, HealthRegistry};
@@ -502,17 +258,8 @@ router.post(health::CHECK, health.handler());
 health.set_all_not_serving();
 ```
 
-Every method takes `&self` and clones share one table, so the registry can
-be handed to a signal handler. `new()` pre-registers the empty service name
-as `Serving`, which is what a probe configured with no service name asks
-for, and `set_all_not_serving()` flips that one too. A poisoned lock is
-recovered rather than propagated, so a panicking handler elsewhere never
-makes health checks start panicking.
-
-An unregistered service name does not claim health. `HealthRegistry::status`
-returns `ServiceUnknown`, but the wire handler answers `grpc-status: 5`, so
-`GrpcClient::health_check("shop.Nope")` is `Err(Error::NotFound(..))`
-rather than `Ok(ServiceUnknown)`.
-
-`is_serving()` is `== Serving` exactly: `Unknown` and `ServiceUnknown` are
-both false.
+The empty service name (what most probes ask for) starts as serving.
+Clones share the same table, so you can pass the registry to a shutdown
+handler. Only `Check` is supported, not `Watch`. Asking about an unknown
+service returns status 5, which `GrpcClient::health_check` reports as
+`Error::NotFound`.

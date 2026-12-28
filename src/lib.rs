@@ -1,12 +1,9 @@
 //! # Toxi Core
 //!
-//! The HTTP server and the router. Everything else in Toxi is built on this.
-//!
-//! A prefix-tree router, typed extractors, Toxi's own HTTP/1.1 codec with
-//! hyper behind it for HTTP/2 and upgrades, TLS, HTTP/3, streaming response
-//! bodies, WebSocket, multipart uploads, a pooled HTTP client, a gRPC client
-//! and server, W3C trace propagation and an AWS Lambda runtime. Most of that
-//! is behind a feature flag; a default build is the first three.
+//! The HTTP server and router at the heart of Toxi: routing with typed
+//! extractors, HTTP/1.1 and HTTP/2, TLS and streaming responses, plus
+//! optional WebSocket, multipart uploads, an HTTP client, gRPC, HTTP/3 and
+//! an AWS Lambda runtime behind feature flags.
 //!
 //! ## The smallest server
 //!
@@ -29,19 +26,6 @@
 //! `"0.0.0.0:8080"`, `"localhost:3000"` and a `SocketAddr` all work. See
 //! [`ListenAddr`]. [`Server::run`] takes the address from `toxi.toml` and the
 //! environment instead.
-//!
-//! ## How a request travels
-//!
-//! A connection is accepted by one of the per-core accept loops in
-//! [`server::accept`](server), which share the address through SO_REUSEPORT.
-//! With the `h1` feature on, Toxi's own codec reads the head; an HTTP/2
-//! preface or anything carrying `Upgrade` is replayed into hyper instead.
-//! The request reaches [`Router::handle`], which walks the prefix tree one
-//! path segment at a time, stores the captured parameters in the request
-//! extensions and calls the handler. The handler's arguments are extractors,
-//! each one a [`FromRequest`] implementation that runs in declaration order.
-//! What comes back is a [`Response`], framed with a content-length when the
-//! body is already bytes and as chunks when it is still being produced.
 //!
 //! ## Handlers
 //!
@@ -75,11 +59,9 @@
 //!
 //! ## Reading further
 //!
-//! The crate's own reference lives beside the source, under `docs/`:
-//! feature flags, routing and extractors, responses and bodies, the server
-//! builder and its operational behaviour, errors, gRPC, the HTTP client,
-//! WebSocket, multipart, Lambda, and the deadline and trace a call carries
-//! across a hop.
+//! Guides live in the repository under `docs/`: feature flags, routing and
+//! extractors, responses, errors, the server, TLS, gRPC, the HTTP client,
+//! WebSocket, multipart, Lambda, and deadlines and tracing.
 
 // rustls is not optional here, so the build needs one of its providers.
 #[cfg(not(any(feature = "tls-ring", feature = "tls-aws-lc")))]
