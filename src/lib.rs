@@ -144,7 +144,7 @@ pub mod grpc;
 #[cfg(feature = "client")]
 pub mod client;
 
-#[cfg(feature = "lambda")]
+#[cfg(any(feature = "lambda", feature = "vercel"))]
 pub mod serverless;
 
 /// TLS/HTTPS support and `SecureServer`.
@@ -278,4 +278,8 @@ mod prose {
     #[cfg(feature = "lambda")]
     #[doc = include_str!("../docs/lambda.md")]
     pub struct Lambda;
+
+    #[cfg(all(feature = "vercel", unix))]
+    #[doc = include_str!("../docs/vercel.md")]
+    pub struct Vercel;
 }

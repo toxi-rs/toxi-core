@@ -144,6 +144,14 @@ client = ["hyper/client", "hyper-util/client", "hyper-util/client-legacy", "dep:
 # through a Router, so the same handlers serve a function and a server.
 lambda = ["dep:httparse"]
 
+# Vercel Functions. Talks to the function runtime directly, so the router
+# answers invocations with no proxy process in front of it.
+vercel = []
+
+# Server::exit_when_idle, for hosts that start a stopped machine again on
+# the next request.
+idle-exit = []
+
 [package.metadata.docs.rs]
-features = ["ws", "http3", "grpc", "multipart", "client", "lambda"]
+features = ["ws", "http3", "grpc", "multipart", "client", "lambda", "vercel", "idle-exit"]
 targets = ["x86_64-unknown-linux-gnu"]

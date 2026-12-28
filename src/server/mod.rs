@@ -115,6 +115,11 @@ pub(crate) mod accept;
 #[cfg(feature = "h1")]
 mod h1;
 pub(crate) mod adapter;
+mod bound;
+#[cfg(any(feature = "vercel", feature = "idle-exit"))]
+pub(crate) mod held;
+#[cfg(feature = "idle-exit")]
+mod idle;
 pub mod limits;
 
 pub use adapter::BodyAdapter;
@@ -139,6 +144,8 @@ pub struct Server<S> {
     reuse_port: bool,
     shutdown_grace: std::time::Duration,
     drain_delay: std::time::Duration,
+    #[cfg(feature = "idle-exit")]
+    idle_exit: Option<std::time::Duration>,
 }
 
 impl<S> Server<S>
@@ -167,6 +174,8 @@ where
             reuse_port: true,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             drain_delay: std::time::Duration::ZERO,
+            #[cfg(feature = "idle-exit")]
+            idle_exit: None,
         }
     }
 
@@ -393,6 +402,15 @@ where
 
     /// Bind a TCP listener to a resolved address and serve requests.
     async fn serve_on(self, addr: SocketAddr) -> Result<()> {
+        #[cfg(feature = "idle-exit")]
+        if let Some(after) = self.idle_exit {
+            let (server, idle) = self.watch_idle(after);
+            return server.serve_until(addr, Some(idle)).await;
+        }
+        self.serve_until(addr, None).await
+    }
+
+    async fn serve_until(self, addr: SocketAddr, stop: Option<bound::Stop>) -> Result<()> {
         let version_str = match self.http_version {
             HttpVersion::Http1 => "HTTP/1.1",
             HttpVersion::Http2 => "HTTP/2",
@@ -432,7 +450,7 @@ where
             descriptors.hard
         );
 
-        let shutdown = accept::shutdown_channel();
+        let shutdown = accept::shutdown_channel_or(stop);
         let serving = Serving {
             service: self.service,
             resolved_cors: self

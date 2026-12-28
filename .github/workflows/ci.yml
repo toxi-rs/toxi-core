@@ -45,10 +45,10 @@ jobs:
         run: cargo check --all-targets --no-default-features --features tls-aws-lc
 
       - name: Check, everything that ships
-        run: cargo check --all-targets --features ws,grpc,multipart,client,lambda
+        run: cargo check --all-targets --features ws,grpc,multipart,client,lambda,vercel,idle-exit
 
       - name: Test
-        run: cargo test --features ws,grpc,multipart,client,lambda
+        run: cargo test --features ws,grpc,multipart,client,lambda,vercel,idle-exit
 
       # Every rustls user in the graph, quinn included, has to agree on
       # aws-lc-rs here, and an HTTP/3 listener is the one that touches all

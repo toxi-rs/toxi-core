@@ -14,6 +14,8 @@ modules. Everything else is opt-in.
 | `multipart` | no | Streamed `multipart/form-data` uploads |
 | `client` | no | A pooled HTTP client |
 | `lambda` | no | AWS Lambda custom runtime |
+| `vercel` | no | Vercel Functions runtime |
+| `idle-exit` | no | `Server::exit_when_idle` |
 | `http3` | no | HTTP/3 over QUIC |
 
 ```toml
@@ -53,6 +55,29 @@ proxy can pass a request body straight through. See [client.md](client.md).
 
 Runs your `Router` as an AWS Lambda function using the custom runtime API.
 Adds no extra dependencies. See [lambda.md](lambda.md).
+
+## vercel
+
+Runs your `Router` as a Vercel Function, which is billed only while it
+answers a request. Adds no extra dependencies. See [vercel.md](vercel.md).
+
+## idle-exit
+
+Adds `Server::exit_when_idle(after)`: the server shuts down gracefully once
+no request has been in flight for `after`. A request counts until its
+response is fully sent. Use it on hosts that stop a machine when its
+process exits and start it again on the next request, such as Fly.io with
+`auto_start_machines = true`, so an idle app costs nothing.
+
+```rust,no_run
+# #[cfg(feature = "idle-exit")]
+# async fn example(router: toxi_core::Router) -> toxi_core::Result<()> {
+toxi_core::Server::new(router)
+    .exit_when_idle(std::time::Duration::from_secs(300))
+    .listen("0.0.0.0:8080")
+    .await
+# }
+```
 
 ## http3
 

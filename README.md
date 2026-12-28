@@ -17,7 +17,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde = { version = "1", features = ["derive"] }
 ```
 
-Optional features: `ws`, `grpc`, `multipart`, `client`, `lambda`, `http3`,
+Optional features: `ws`, `grpc`, `multipart`, `client`, `lambda`, `vercel`, `idle-exit`, `http3`,
 `tls-aws-lc`. See [Feature flags](#feature-flags).
 
 ## Quick start
@@ -158,6 +158,8 @@ SIGTERM (finishing in-flight requests, up to 30 seconds). See
 | `client` | no | A pooled HTTP client |
 | `grpc` | no | gRPC client and server, reflection, health |
 | `lambda` | no | AWS Lambda runtime |
+| `vercel` | no | Vercel Functions runtime |
+| `idle-exit` | no | Exit after a quiet spell, for hosts that restart on demand |
 | `http3` | no | HTTP/3 over QUIC |
 
 One TLS provider must be on. To use aws-lc-rs, turn default features off:
@@ -183,6 +185,7 @@ aws-lc-rs needs cmake and a C compiler; ring does not.
 | [WebSocket](https://github.com/toxi-rs/toxi-core/blob/main/docs/websocket.md) | upgrading and using a socket |
 | [Multipart](https://github.com/toxi-rs/toxi-core/blob/main/docs/multipart.md) | file uploads |
 | [Lambda](https://github.com/toxi-rs/toxi-core/blob/main/docs/lambda.md) | running on AWS Lambda |
+| [Vercel](https://github.com/toxi-rs/toxi-core/blob/main/docs/vercel.md) | running as a Vercel Function |
 | [Deadlines and tracing](https://github.com/toxi-rs/toxi-core/blob/main/docs/context.md) | passing deadlines and trace ids between services |
 
 [API docs](https://rust-toxi.dev/docs/toxi-core) ·

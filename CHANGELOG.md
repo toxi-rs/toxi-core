@@ -8,6 +8,8 @@ which remains the full documentation hub.
 
 ### Added
 
+- Vercel Functions behind the `vercel` feature: `serverless::vercel::serve` runs a router as a function and tells the runtime when each request is done, so an idle instance costs nothing. The same call serves plain HTTP behind Vercel's own proxy, in a container or locally. See `docs/vercel.md`.
+- `Server::exit_when_idle` behind the `idle-exit` feature: shut down gracefully once no request has been in flight for a while, for hosts that stop a machine when its process exits and start it on the next request.
 - HTTP client behind the `client` feature: connection pooling, timeouts, `RetryPolicy` with backoff and a retry budget, and a per-host `CircuitBreaker`. `ClientResponse::into_bounded_body` applies the call's deadline to a streamed body.
 - gRPC behind the `grpc` feature: `GrpcClient` (plain HTTP/2 and TLS), all four call shapes on both sides (`unary`, `unary_ctx`, `server_stream`, `client_stream`, `bidi_stream`), `GrpcContext` for passing metadata and deadlines to the next call, server reflection, and the `grpc.health.v1` health service.
 - WebSocket behind the `ws` feature: `WebSocketUpgrade::on_upgrade_socket` gives you a `ws::WebSocket`.
