@@ -13,7 +13,8 @@ which remains the full documentation hub.
 - WebSocket behind the `ws` feature: `WebSocketUpgrade::on_upgrade_socket` gives you a `ws::WebSocket`.
 - Multipart uploads behind the `multipart` feature: a streaming `Multipart` extractor with size limits and safe file names.
 - AWS Lambda runtime behind the `lambda` feature: `serverless::serve` for API Gateway, Function URLs and ALB, and `serverless::serve_events` for other triggers.
-- `trace` module and `Trace` extractor for W3C `traceparent`, sent automatically by the HTTP and gRPC clients.
+- `trace` module and `Trace` extractor for W3C `traceparent`, sent automatically by the HTTP and gRPC clients. A traceparent is created when the caller sent none; `ClientBuilder::no_trace_propagation` turns propagation off.
+- A `ClientError` converts into `Error`: a 5xx from a downstream service becomes 503 and a 4xx becomes 500, so a dependency's status and internal URL are not passed on to your caller.
 - `deadline` module: deadlines travel between services in the `grpc-timeout` header.
 - Streaming responses: `Body::channel`, `Body::from_stream`, `Body::fail`, `BodySender::abort`, `Response::stream` and `Response::event_stream`.
 - `Response::with_status` for intended non-2xx responses.
@@ -31,7 +32,17 @@ which remains the full documentation hub.
 - **Breaking:** the request body extractor is now `RawBody<T>`. `Body` at the crate root is the body type.
 - **Breaking:** `Result<T>` is now `Result<T, E = Error>`, so it no longer hides `std::result::Result` from derive macros in the same module.
 - **Breaking:** a closure handler with a bare `Ok(..)` and no return type needs one now, or can return the `Response` directly.
-- **Breaking:** the HTTP/1.1 server rejects ambiguous requests with 400, including `CONNECT`, `TRACE` with a body, conflicting framing headers, and a missing or repeated `Host`.
+- **Breaking:** `Router::with_cors` is removed. It set a field nothing read, so no CORS headers appeared. Call `Server::with_cors` or `SecureServer::with_cors` instead, which also cover error responses.
+- **Breaking:** `render_ignition_error` is removed. The HTML error page is no longer served on any path.
+- **Breaking:** `impl_handler_for_fn!` is no longer exported. It could not be used from another crate (the orphan rule refuses the impl it writes). Past twelve extractors, bundle some into one `FromRequest` type.
+- **Breaking:** the HTTP/1.1 server rejects ambiguous requests with 400, including `CONNECT`, `TRACE` with a body, conflicting framing headers, and a missing or repeated `Host`. Also refused: an absolute-form target whose authority disagrees with `Host`, `Transfer-Encoding` where `chunked` is not last, a chunk size with a leading `+` or surrounding whitespace, an overlong chunk extension, `*` as the target of anything but `OPTIONS`, and trailers over 8 KiB.
+- A handler's own `Content-Length` is dropped and recomputed from the body, except on `HEAD`. A wrong value was splitting the response.
+- Response bodies are streamed. A body already in memory is still one write with a `content-length`; a body still being produced is sent in chunks as it is produced instead of after it ends.
+- `max_connections` is one limit for the whole process, shared by every worker. Left unset, it comes from the open file limit, up to 16,384.
+- Every listener binds with `SO_REUSEPORT`, so a stale process holding the port no longer makes the bind fail. `reuse_port(false)` restores an exclusive bind.
+- Request bodies have a 30 second idle timeout (`with_body_idle_timeout`), and a `Content-Length` over the body limit gets 413 before `100 Continue` is sent. `with_body_limit` is enforced: an oversized request gets 413 instead of being read in full.
+- HTTP/2 flow control windows are 256 KiB per stream and 1 MiB per connection on every HTTP/2 path. `adaptive_window` is on for cleartext `Auto` and off for cleartext `Http2`.
+- Idle connections hold less memory: the read buffer starts at 1 KiB and grows to fit, and a declared body length is reserved in one go.
 - `Server::listen_h3` is deprecated. Run an `Http3Server` and a `SecureServer` side by side instead; see `docs/server.md`.
 - The server raises the open file limit at startup and sets a default connection limit from it.
 - Graceful shutdown waits for in-flight requests (30 seconds by default) on both `Server` and `SecureServer`.
@@ -41,6 +52,7 @@ which remains the full documentation hub.
 - Error responses are the same JSON over HTTP/1.1, HTTP/2 and HTTP/3.
 - `SecureServer` logs through `log` instead of printing.
 - `hyper-tungstenite` and `tungstenite` are no longer dependencies.
+- The minimum supported Rust version is now 1.89.
 
 ### Fixed
 
@@ -51,6 +63,8 @@ which remains the full documentation hub.
 - A TLS listener set to `Http2` offers `h2` over ALPN.
 - HTTP/3 serves streams concurrently, passes request bodies and response trailers through, and works with `tls-aws-lc`.
 - TLS connections set `TCP_NODELAY`.
+- A TLS listener keeps serving after an `accept()` error. Under file descriptor pressure it used to stop serving while looking healthy.
+- A TLS listener set to `Http1` offers `http/1.1` over ALPN, and `Auto` offers both.
 
 ## 3.2.2 - 2026-12-17
 

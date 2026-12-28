@@ -2,6 +2,7 @@
 name = "toxi-core"
 version = "4.0.0"
 edition = "2021"
+rust-version = "1.89"
 authors = ["Meshack Bahati Ouma <bahatikylemeshack@gmail.com>"]
 description = "HTTP server, prefix-tree router and typed extractors for the Toxi web framework."
 license = "MIT OR Apache-2.0"
@@ -10,6 +11,18 @@ homepage = "https://rust-toxi.dev"
 documentation = "https://rust-toxi.dev/docs/toxi-core"
 keywords = ["web", "framework", "http", "async", "server"]
 categories = ["web-programming", "asynchronous"]
+readme = "README.md"
+include = [
+    "/src",
+    "/docs",
+    "/examples",
+    "/tests",
+    "/benches",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
 
 [dependencies]
 bytes = "1.11.0"
@@ -130,3 +143,7 @@ client = ["hyper/client", "hyper-util/client", "hyper-util/client-legacy", "dep:
 # AWS Lambda custom runtime. Polls the runtime API and routes the invocation
 # through a Router, so the same handlers serve a function and a server.
 lambda = ["dep:httparse"]
+
+[package.metadata.docs.rs]
+features = ["ws", "http3", "grpc", "multipart", "client", "lambda"]
+targets = ["x86_64-unknown-linux-gnu"]

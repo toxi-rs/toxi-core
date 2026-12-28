@@ -144,7 +144,7 @@ Server::new(Router::new())
 By default the server runs one accept loop per core, caps connections based
 on the process file descriptor limit, and shuts down gracefully on Ctrl-C or
 SIGTERM (finishing in-flight requests, up to 30 seconds). See
-[docs/server.md](docs/server.md) for every setting.
+[docs/server.md](https://github.com/toxi-rs/toxi-core/blob/main/docs/server.md) for every setting.
 
 ## Feature flags
 
@@ -172,19 +172,19 @@ aws-lc-rs needs cmake and a C compiler; ring does not.
 
 | Page | Covers |
 | --- | --- |
-| [Feature flags](docs/features.md) | every flag in detail |
-| [Routing and extractors](docs/routing.md) | patterns, extractors, layers, CORS, versioning |
-| [Responses and bodies](docs/responses.md) | constructors, streaming, SSE |
-| [Errors](docs/errors.md) | error types and what clients see |
-| [The server](docs/server.md) | workers, limits, timeouts, shutdown, HTTP/3 |
-| [TLS](docs/tls.md) | serving HTTPS |
-| [gRPC](docs/grpc.md) | services, clients, reflection, health |
-| [HTTP client](docs/client.md) | requests, retries, circuit breaker |
-| [WebSocket](docs/websocket.md) | upgrading and using a socket |
-| [Multipart](docs/multipart.md) | file uploads |
-| [Lambda](docs/lambda.md) | running on AWS Lambda |
-| [Deadlines and tracing](docs/context.md) | passing deadlines and trace ids between services |
+| [Feature flags](https://github.com/toxi-rs/toxi-core/blob/main/docs/features.md) | every flag in detail |
+| [Routing and extractors](https://github.com/toxi-rs/toxi-core/blob/main/docs/routing.md) | patterns, extractors, layers, CORS, versioning |
+| [Responses and bodies](https://github.com/toxi-rs/toxi-core/blob/main/docs/responses.md) | constructors, streaming, SSE |
+| [Errors](https://github.com/toxi-rs/toxi-core/blob/main/docs/errors.md) | error types and what clients see |
+| [The server](https://github.com/toxi-rs/toxi-core/blob/main/docs/server.md) | workers, limits, timeouts, shutdown, HTTP/3 |
+| [TLS](https://github.com/toxi-rs/toxi-core/blob/main/docs/tls.md) | serving HTTPS |
+| [gRPC](https://github.com/toxi-rs/toxi-core/blob/main/docs/grpc.md) | services, clients, reflection, health |
+| [HTTP client](https://github.com/toxi-rs/toxi-core/blob/main/docs/client.md) | requests, retries, circuit breaker |
+| [WebSocket](https://github.com/toxi-rs/toxi-core/blob/main/docs/websocket.md) | upgrading and using a socket |
+| [Multipart](https://github.com/toxi-rs/toxi-core/blob/main/docs/multipart.md) | file uploads |
+| [Lambda](https://github.com/toxi-rs/toxi-core/blob/main/docs/lambda.md) | running on AWS Lambda |
+| [Deadlines and tracing](https://github.com/toxi-rs/toxi-core/blob/main/docs/context.md) | passing deadlines and trace ids between services |
 
 [API docs](https://rust-toxi.dev/docs/toxi-core) ·
 [Repo](https://github.com/toxi-rs/toxi-core) ·
-[Changelog](CHANGELOG.md)
+[Changelog](https://github.com/toxi-rs/toxi-core/blob/main/CHANGELOG.md)
