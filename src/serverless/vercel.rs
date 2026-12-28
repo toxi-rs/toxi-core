@@ -1,4 +1,4 @@
-//! Vercel Functions, behind the `vercel` feature.
+//! Vercel Functions, behind the `serverless` feature.
 //!
 //! A Vercel function is an ordinary HTTP server on loopback plus a Unix
 //! socket to the runtime. The process says `server-started` on the socket

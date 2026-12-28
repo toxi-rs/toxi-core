@@ -146,12 +146,12 @@ lambda = ["dep:httparse"]
 
 # Vercel Functions. Talks to the function runtime directly, so the router
 # answers invocations with no proxy process in front of it.
-vercel = []
+serverless = []
 
 # Server::exit_when_idle, for hosts that start a stopped machine again on
 # the next request.
 idle-exit = []
 
 [package.metadata.docs.rs]
-features = ["ws", "http3", "grpc", "multipart", "client", "lambda", "vercel", "idle-exit"]
+features = ["ws", "http3", "grpc", "multipart", "client", "lambda", "serverless", "idle-exit"]
 targets = ["x86_64-unknown-linux-gnu"]

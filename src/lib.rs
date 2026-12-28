@@ -151,7 +151,7 @@ pub mod grpc;
 #[allow(rustdoc::redundant_explicit_links)]
 pub mod client;
 
-#[cfg(any(feature = "lambda", feature = "vercel"))]
+#[cfg(any(feature = "lambda", feature = "serverless"))]
 pub mod serverless;
 
 /// TLS/HTTPS support and `SecureServer`.
@@ -289,7 +289,7 @@ mod prose {
     #[doc = include_str!("../docs/lambda.md")]
     pub struct Lambda;
 
-    #[cfg(all(feature = "vercel", unix))]
+    #[cfg(all(feature = "serverless", unix))]
     #[doc = include_str!("../docs/vercel.md")]
     pub struct Vercel;
 }

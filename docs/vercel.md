@@ -1,6 +1,6 @@
 # Vercel Functions
 
-Needs the `vercel` feature. Run the same `Router` as a Vercel Function or as
+Needs the `serverless` feature. Run the same `Router` as a Vercel Function or as
 a normal server.
 
 A function only costs money while it is answering a request. A container

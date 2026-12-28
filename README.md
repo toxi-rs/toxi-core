@@ -17,7 +17,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde = { version = "1", features = ["derive"] }
 ```
 
-Optional features: `ws`, `grpc`, `multipart`, `client`, `lambda`, `vercel`, `idle-exit`, `http3`,
+Optional features: `ws`, `grpc`, `multipart`, `client`, `lambda`, `serverless`, `idle-exit`, `http3`,
 `tls-aws-lc`. See [Feature flags](#feature-flags).
 
 ## Quick start
@@ -158,7 +158,7 @@ SIGTERM (finishing in-flight requests, up to 30 seconds). See
 | `client` | no | A pooled HTTP client |
 | `grpc` | no | gRPC client and server, reflection, health |
 | `lambda` | no | AWS Lambda runtime |
-| `vercel` | no | Vercel Functions runtime |
+| `serverless` | no | Vercel Functions runtime |
 | `idle-exit` | no | Exit after a quiet spell, for hosts that restart on demand |
 | `http3` | no | HTTP/3 over QUIC |
 

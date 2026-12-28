@@ -116,7 +116,7 @@ pub(crate) mod accept;
 mod h1;
 pub(crate) mod adapter;
 mod bound;
-#[cfg(any(feature = "vercel", feature = "idle-exit"))]
+#[cfg(any(feature = "serverless", feature = "idle-exit"))]
 pub(crate) mod held;
 #[cfg(feature = "idle-exit")]
 mod idle;

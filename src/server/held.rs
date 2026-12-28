@@ -1,6 +1,6 @@
 //! Knowing when a response is finished, not just returned.
 //!
-//! Used by `vercel` to say when an invocation ends and by `idle-exit` to
+//! Used by the Vercel adapter to say when an invocation ends and by `idle-exit` to
 //! count requests in flight. Both need the moment the last byte is handed
 //! over, which for a streamed body is long after the handler returns.
 

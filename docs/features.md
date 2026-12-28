@@ -14,7 +14,7 @@ modules. Everything else is opt-in.
 | `multipart` | no | Streamed `multipart/form-data` uploads |
 | `client` | no | A pooled HTTP client |
 | `lambda` | no | AWS Lambda custom runtime |
-| `vercel` | no | Vercel Functions runtime |
+| `serverless` | no | Vercel Functions runtime |
 | `idle-exit` | no | `Server::exit_when_idle` |
 | `http3` | no | HTTP/3 over QUIC |
 
@@ -56,7 +56,7 @@ proxy can pass a request body straight through. See [client.md](client.md).
 Runs your `Router` as an AWS Lambda function using the custom runtime API.
 Adds no extra dependencies. See [lambda.md](lambda.md).
 
-## vercel
+## serverless
 
 Runs your `Router` as a Vercel Function, which is billed only while it
 answers a request. Adds no extra dependencies. See [vercel.md](vercel.md).
