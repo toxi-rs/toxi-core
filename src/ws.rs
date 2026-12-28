@@ -58,6 +58,31 @@ where
     }
 
     /// The next message, or `None` once the connection is done.
+    ///
+    /// Cancel-safe: it can sit in a `tokio::select!` branch. Dropped
+    /// before it returns, it loses no message, and replies it was still
+    /// writing go out on the next call to `recv` or [`Self::flush`].
+    ///
+    /// ```rust,no_run
+    /// # async fn run(mut socket: toxi_core::ws::UpgradedSocket,
+    /// #              mut events: tokio::sync::mpsc::Receiver<String>) {
+    /// use toxi_core::ws::Message;
+    ///
+    /// loop {
+    ///     tokio::select! {
+    ///         msg = socket.recv() => match msg {
+    ///             Some(Ok(msg)) if !msg.is_close() => { /* handle it */ }
+    ///             _ => break,
+    ///         },
+    ///         Some(event) = events.recv() => {
+    ///             if socket.send(Message::text(event)).await.is_err() {
+    ///                 break;
+    ///             }
+    ///         }
+    ///     }
+    /// }
+    /// # }
+    /// ```
     pub async fn recv(&mut self) -> Option<Result<Message, WsError>> {
         self.reading = true;
         if self.unflushed && self.worth_probing() {
@@ -73,11 +98,13 @@ where
         if self.unflushed {
             // About to block. Queued replies go out first; waiting on a read
             // with unwritten bytes in hand is how both ends end up waiting
-            // for each other.
-            self.unflushed = false;
+            // for each other. The flag clears only once the flush is done,
+            // so a recv dropped mid-flush leaves it for the next one.
             if let Err(e) = self.inner.flush().await {
+                self.unflushed = false;
                 return Some(Err(e));
             }
+            self.unflushed = false;
         }
         self.inner.next().await
     }
@@ -116,8 +143,9 @@ where
 
     /// Write queued messages now.
     pub async fn flush(&mut self) -> Result<(), WsError> {
+        let done = self.inner.flush().await;
         self.unflushed = false;
-        self.inner.flush().await
+        done
     }
 
     /// Send a close frame and flush.

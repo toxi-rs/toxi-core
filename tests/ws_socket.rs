@@ -210,3 +210,46 @@ async fn a_greeting_sent_before_the_first_recv_arrives() {
         .expect("frame");
     assert_eq!(got, Message::Text("hello".into()));
 }
+
+/// `recv` inside `select!` gets dropped whenever the other branch wins. If
+/// that happens while it is writing queued replies, the next `recv` still
+/// has to write them, or they sit in the buffer forever.
+#[tokio::test]
+async fn a_cancelled_recv_still_flushes_on_the_next_one() {
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::WebSocketStream;
+    use toxi_core::ws::WebSocket;
+
+    // tiny pipe, so the flush blocks until the client reads
+    let (a, b) = tokio::io::duplex(64);
+    let mut server = WebSocket::from_raw(a, Role::Server, None).await;
+    let mut client = WebSocketStream::from_raw_socket(b, Role::Client, None).await;
+
+    client.send(Message::text("hi")).await.unwrap();
+    server.recv().await.unwrap().unwrap();
+
+    let reply = "x".repeat(4096);
+    server.send(Message::text(reply.clone())).await.unwrap();
+
+    tokio::select! {
+        _ = server.recv() => panic!("nothing was sent to read"),
+        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+
+    // the server waits for the next message, the client for the reply
+    let next = tokio::spawn(async move {
+        let got = server.recv().await;
+        (server, got)
+    });
+    let got = tokio::time::timeout(Duration::from_secs(2), client.next())
+        .await
+        .expect("the queued reply never arrived")
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.into_text().unwrap(), reply);
+
+    client.send(Message::text("bye")).await.unwrap();
+    let (_server, got) = next.await.unwrap();
+    assert_eq!(got.unwrap().unwrap().into_text().unwrap(), "bye");
+}

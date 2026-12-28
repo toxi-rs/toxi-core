@@ -62,6 +62,7 @@ which remains the full documentation hub.
 - `Path<i64>` and other single values extract from one-parameter routes.
 - `WebSocketUpgrade` accepts `Upgrade: WebSocket` in any case.
 - Push-only WebSocket handlers send their messages immediately.
+- `ws::WebSocket::recv` is cancel-safe: dropped inside `tokio::select!`, it loses no message, and queued sends it was writing go out on the next `recv` or `flush`.
 - `with_cors` adds headers on a default build.
 - A TLS listener set to `Http2` offers `h2` over ALPN.
 - HTTP/3 serves streams concurrently, passes request bodies and response trailers through, and works with `tls-aws-lc`.

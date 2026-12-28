@@ -41,6 +41,27 @@ sockets work as expected. After that, sends are queued and written when
 the next `recv` waits for input. Call `flush()` if you need a message out
 right away.
 
+`recv` is cancel-safe, so it can be one branch of a `tokio::select!` next
+to a channel of messages to push. If the other branch wins, no incoming
+message is lost, and queued sends that were still being written go out on
+the next `recv` or `flush()`.
+
+```rust,ignore
+loop {
+    tokio::select! {
+        msg = socket.recv() => match msg {
+            Some(Ok(msg)) if !msg.is_close() => { /* handle it */ }
+            _ => break,
+        },
+        Some(event) = events.recv() => {
+            if socket.send(Message::text(event)).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+```
+
 To change frame and message size limits, pass a `WebSocketConfig` to
 `on_upgrade_socket_with`.
 
