@@ -33,7 +33,7 @@
 //! | Setting | Default |
 //! | --- | --- |
 //! | [`workers`](Server::workers) | one per core, per listener |
-//! | [`max_connections`](Server::max_connections) | derived, see [`limits::default_total_connections`] |
+//! | [`max_connections`](Server::max_connections) | derived, see [`limits::default_total_connections`](crate::server::limits::default_total_connections) |
 //! | [`with_body_limit`](Server::with_body_limit) | 10 MB |
 //! | [`with_body_idle_timeout`](Server::with_body_idle_timeout) | 30 seconds |
 //! | [`with_write_idle_timeout`](Server::with_write_idle_timeout) | unset |
@@ -49,7 +49,7 @@
 //! listener sharing the address through SO_REUSEPORT, so a connection is
 //! served on the core that accepted it. They share one connection
 //! semaphore, which is why [`max_connections`](Server::max_connections) is
-//! a figure for the whole process. See [`limits`] for how the default is
+//! a figure for the whole process. See [`limits`](crate::server::limits) for how the default is
 //! derived and what happens past it, and `docs/server.md` for shutdown,
 //! the timeouts and the HTTP/1.1 framing rules.
 

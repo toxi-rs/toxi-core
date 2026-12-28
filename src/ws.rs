@@ -1,6 +1,6 @@
 //! WebSocket sockets for handlers that took the upgrade.
 //!
-//! The point of this type is what [`WebSocket::recv`] does before it blocks.
+//! The point of this type is what [`WebSocket::recv`](crate::ws::WebSocket::recv) does before it blocks.
 //! Frames the last read already decoded come back without touching the
 //! socket, and replies queued meanwhile go out in a single write once there
 //! is nothing left to hand over. A handler written one message at a time

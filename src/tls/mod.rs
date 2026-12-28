@@ -1,11 +1,11 @@
 //! HTTPS and HTTP/2 support for Toxi.
 //!
-//! [`TlsConfig`] loads the certificate, decides what ALPN advertises and
-//! says whether a client certificate is wanted; [`SecureServer`] in
-//! `server` does the listening, and [`PeerIdentity`] is what a handler
+//! [`TlsConfig`](crate::tls::TlsConfig) loads the certificate, decides what ALPN advertises and
+//! says whether a client certificate is wanted; [`SecureServer`](crate::tls::SecureServer) in
+//! `server` does the listening, and [`PeerIdentity`](crate::tls::PeerIdentity) is what a handler
 //! reads a verified client off.
 //!
-//! [`default_provider`] is the one place the rustls crypto provider is
+//! [`default_provider`](crate::tls::default_provider) is the one place the rustls crypto provider is
 //! chosen, and code outside this crate that builds a rustls config by hand
 //! has to go through it too. `docs/tls.md` says why, along with the
 //! certificate formats each path accepts and the ALPN each listener

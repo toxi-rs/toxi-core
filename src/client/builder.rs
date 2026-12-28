@@ -50,7 +50,7 @@ impl Default for ClientBuilder {
 
 impl ClientBuilder {
     /// The deadline on a whole call: connect, send, response head, and the
-    /// body when it is read through [`ClientResponse::bytes`] and friends.
+    /// body when it is read through [`ClientResponse::bytes`](crate::client::ClientResponse::bytes) and friends.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self

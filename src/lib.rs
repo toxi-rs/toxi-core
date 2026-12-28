@@ -97,15 +97,19 @@ pub mod trace;
 /// as well as low-level errors from hyper, serde, and I/O.
 pub mod error;
 
+pub mod addr;
+
 /// Request extractors for pulling typed data from incoming requests.
 ///
 /// Built-in extractors: [`Json<T>`](extract::Json), [`Path<T>`](extract::Path),
 /// [`Query<T>`](extract::Query), [`State<T>`](extract::State),
-/// [`Form<T>`](extract::Form), [`Cookies`](extract::Cookies),
-/// [`Body<T>`](extract::Body), [`WebSocketUpgrade`](extract::WebSocketUpgrade).
+/// [`Form<T>`](extract::Form), [`Cookies`],
+/// [`RawBody<T>`](extract::RawBody), [`WebSocketUpgrade`].
 ///
 /// Custom extractors implement the [`FromRequest`](extract::FromRequest) trait.
-pub mod addr;
+// docs on both sides of the module, resolved by rustdoc in two scopes: the
+// explicit targets fix one half and trip this lint in the other
+#[allow(rustdoc::redundant_explicit_links)]
 pub mod extract;
 pub mod json;
 pub mod params;
@@ -116,7 +120,8 @@ pub mod request;
 /// Response constructors and helpers.
 ///
 /// Provides [`ToxiResponse::json`], [`ToxiResponse::text`], [`ToxiResponse::html`],
-/// and convenience functions in the [`helpers`] module.
+/// and convenience functions in the [`helpers`](response::helpers) module.
+#[allow(rustdoc::redundant_explicit_links)]
 pub mod response;
 
 /// HTTP router with path parameters, middleware, and CORS support.
@@ -131,6 +136,7 @@ pub mod router;
 /// The [`Server`] binds a TCP listener, adapts incoming hyper requests via
 /// [`BodyAdapter`](server::BodyAdapter), and dispatches to the router.
 /// Supports HTTP/2 via [`HttpVersion`].
+#[allow(rustdoc::redundant_explicit_links)]
 pub mod server;
 
 #[cfg(feature = "grpc")]
@@ -139,9 +145,10 @@ pub mod grpc;
 /// An HTTP client, behind the `client` feature.
 ///
 /// A pooled, keep-alive client on the same hyper the server runs on, with
-/// the same [`Body`](types::Body) on both sides. Deadlines are on by
+/// the same [`Body`] on both sides. Deadlines are on by
 /// default; retry and the circuit breaker are one line each.
 #[cfg(feature = "client")]
+#[allow(rustdoc::redundant_explicit_links)]
 pub mod client;
 
 #[cfg(any(feature = "lambda", feature = "vercel"))]
@@ -151,16 +158,18 @@ pub mod serverless;
 ///
 /// Provides [`TlsConfig`](tls::TlsConfig) for loading certificates and
 /// [`SecureServer`](tls::SecureServer) for serving over HTTPS with ALPN negotiation.
+#[allow(rustdoc::redundant_explicit_links)]
 pub mod tls;
 
 /// The request, response and body types every handler sees.
 ///
-/// - [`Body`](types::Body), a concrete enum: `Empty`, `Full`, hyper's
+/// - [`Body`], a concrete enum: `Empty`, `Full`, hyper's
 ///   `Incoming`, or `Boxed` for anything else. The common cases cost no
 ///   allocation. `BoxBody` and `ToxiBody` are aliases for it.
 /// - [`ToxiRequest`], `http::Request<Body>`
 /// - [`ToxiResponse`], a newtype over `http::Response<Body>` that adds
 ///   constructors and derefs to the inner response
+#[allow(rustdoc::redundant_explicit_links)]
 pub mod types;
 
 /// API versioning with [`ApiVersion`] and [`VersionedRouter`].
@@ -171,6 +180,7 @@ pub mod cookie;
 
 /// WebSocket sockets, behind the `ws` feature.
 #[cfg(feature = "ws")]
+#[allow(rustdoc::redundant_explicit_links)]
 pub mod ws;
 
 /// `multipart/form-data` uploads, behind the `multipart` feature.

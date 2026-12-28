@@ -37,9 +37,9 @@
 //!
 //! ## What reaches the client
 //!
-//! [`error_body`] is the one place that renders an error, and both the
+//! [`error_body`](crate::error::error_body) is the one place that renders an error, and both the
 //! HTTP/1.1 codec and the hyper paths call it, so the same failure reads
-//! the same whichever protocol asked. [`client_message`] decides what goes
+//! the same whichever protocol asked. [`client_message`](crate::error::client_message) decides what goes
 //! in it.
 //!
 //! A 4xx keeps its message, because the caller is the one who has to act on
@@ -65,7 +65,7 @@
 //!
 //! The detail comes back only when `TOXI_ENV=development`. Unset means
 //! production, so a deployment that sets no environment is the one that
-//! says least. [`in_development`] reads the variable once per process.
+//! says least. [`in_development`](crate::error::in_development) reads the variable once per process.
 
 use thiserror::Error;
 
@@ -176,7 +176,7 @@ pub enum Error {
 
 /// A specialized Result type for Toxi applications.
 ///
-/// The error defaults to [`Error`], so `Result<Response>` reads as before.
+/// The error defaults to [`Error`](enum@Error), so `Result<Response>` reads as before.
 /// The second parameter exists so that this alias, which the prelude pulls
 /// into scope, does not break code or derive macros that write a two
 /// parameter `Result`.
@@ -203,7 +203,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// }
 /// ```
 ///
-/// It answers 500. A Toxi [`Error`] put through it keeps its own status, so
+/// It answers 500. A Toxi [`Error`](enum@Error) put through it keeps its own status, so
 /// `Err(Error::NotFound(..))?` inside such a handler is still a 404.
 pub struct AnyError(Box<dyn std::error::Error + Send + Sync>);
 

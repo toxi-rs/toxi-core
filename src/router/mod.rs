@@ -66,7 +66,7 @@
 //! router.get("/", show);
 //! ```
 //!
-//! [`Router::layer`] takes a `tower::Layer` whose output is an [`Endpoint`],
+//! [`Router::layer`] takes a `tower::Layer` whose output is an [`Endpoint`](crate::router::Endpoint),
 //! applied to every route registered after it. A layer that changes the
 //! response body type cannot be one, so `tower-http`'s compression and CORS
 //! layers go around the whole router with `ServiceBuilder` instead. CORS

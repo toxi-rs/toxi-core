@@ -30,20 +30,20 @@
 //!
 //! The server's `with_body_limit` governs the whole request and is counted
 //! as the body streams, so it holds for an upload that never declares a
-//! length. On top of that [`Limits`] bounds how many fields a request may
+//! length. On top of that [`Limits`](crate::multipart::Limits) bounds how many fields a request may
 //! carry, how large a text field may be, and how large a file may be; the
-//! defaults are in [`Limits::default`]. [`Field::chunk`] is the only way
+//! defaults are in [`Limits::default`](crate::multipart::Limits::default). [`Field::chunk`](crate::multipart::Field::chunk) is the only way
 //! past the per-field bound, and it is the one that hands the bytes
 //! straight on.
 //!
 //! `docs/multipart.md` has the whole reference, including what
-//! [`safe_file_name`] does to a name and what `save_in` refuses.
+//! [`safe_file_name`](crate::multipart::safe_file_name) does to a name and what `save_in` refuses.
 //!
 //! # Filenames
 //!
-//! [`Field::file_name`] is what the client sent, and a client may send
-//! `../../etc/cron.d/x`. [`Field::save_in`] does not use it: it writes
-//! under [`Field::safe_file_name`], which has no directory component, and
+//! [`Field::file_name`](crate::multipart::Field::file_name) is what the client sent, and a client may send
+//! `../../etc/cron.d/x`. [`Field::save_in`](crate::multipart::Field::save_in) does not use it: it writes
+//! under [`Field::safe_file_name`](crate::multipart::Field::safe_file_name), which has no directory component, and
 //! then checks the result is still inside the directory it was given.
 
 use std::path::{Path, PathBuf};

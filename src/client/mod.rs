@@ -12,7 +12,7 @@
 //! - **A deadline.** Thirty seconds on every call, and it is a number you can
 //!   lower, not a feature you can forget to turn on. A call with no bound is
 //!   the most common way one slow dependency takes out everything upstream of
-//!   it, so going without one takes a call: [`RequestBuilder::no_timeout`].
+//!   it, so going without one takes a call: [`RequestBuilder::no_timeout`](crate::client::RequestBuilder::no_timeout).
 //! - **A connection pool**, keep-alive, and HTTP/2 when the server offers it
 //!   over ALPN.
 //! - **TLS** from the rustls stack the server already uses, trusting the
