@@ -85,6 +85,26 @@ impl ToxiResponse {
     }
 }
 
+/// Status, version, headers and a summary of the body: its kind and, when
+/// it is already in memory, its length. Body bytes are never printed.
+///
+/// ```rust
+/// let res = toxi_core::Response::text("hello");
+/// let out = format!("{res:?}");
+/// assert!(out.contains("200") && out.contains("5 bytes"));
+/// assert!(!out.contains("hello"));
+/// ```
+impl std::fmt::Debug for ToxiResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToxiResponse")
+            .field("status", &self.0.status())
+            .field("version", &self.0.version())
+            .field("headers", self.0.headers())
+            .field("body", self.0.body())
+            .finish()
+    }
+}
+
 impl std::ops::Deref for ToxiResponse {
     type Target = Response<BoxBody>;
     fn deref(&self) -> &Self::Target {
@@ -132,4 +152,26 @@ impl<B: Default + From<BoxBody>> From<ToxiResponse> for hyper::Response<B> {
 #[allow(non_snake_case)]
 pub fn Ok<T>(value: T) -> crate::error::Result<T> {
     std::result::Result::Ok(value)
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn debug_shows_the_head_and_not_the_body() {
+        let mut res = ToxiResponse::new(
+            Response::builder()
+                .status(404)
+                .header("content-type", "text/plain")
+                .body(Body::from("secret ".repeat(1000)))
+                .unwrap(),
+        );
+        res.headers_mut().insert("x-request-id", "abc".parse().unwrap());
+        let out = format!("{res:?}");
+        assert!(out.contains("404"), "{out}");
+        assert!(out.contains("x-request-id"), "{out}");
+        assert!(out.contains("7000 bytes"), "{out}");
+        assert!(!out.contains("secret"), "{out}");
+    }
 }

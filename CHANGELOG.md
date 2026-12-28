@@ -28,6 +28,7 @@ which remains the full documentation hub.
 - `tls::ClientTls`, shared by the HTTP and gRPC clients, and `tls::default_provider`.
 - `tls-ring` (default) and `tls-aws-lc` features to choose the crypto provider.
 - `Http3Server::with_body_limit`.
+- `Response` (`ToxiResponse`) implements `Debug`, showing the status, version, headers and the body's kind and length, never the body bytes.
 
 ### Changed
 
