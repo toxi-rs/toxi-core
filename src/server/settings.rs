@@ -1,17 +1,10 @@
 //! The builder's settings, one method each.
 
-use tower_service::Service;
-
 use super::{HttpVersion, Server};
-use crate::error::Error;
 use crate::router::CorsConfig;
-use crate::types::{ToxiRequest, ToxiResponse};
+use crate::service::HttpService;
 
-impl<S> Server<S>
-where
-    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
-    S::Future: Send + 'static,
-{
+impl<S: HttpService> Server<S> {
     /// Configure CORS for the server (applies to all responses including errors)
     pub fn with_cors(mut self, cors_config: CorsConfig) -> Self {
         self.cors_config = Some(cors_config);

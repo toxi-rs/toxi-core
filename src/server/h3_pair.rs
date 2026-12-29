@@ -1,17 +1,10 @@
 //! The deprecated TCP plus UDP pair behind `listen_h3`.
 
-use tower_service::Service;
-
 use super::{http3_server, Http3Server, HttpVersion, Server};
 use crate::addr::ListenAddr;
-use crate::error::{Error, Result};
-use crate::types::{ToxiRequest, ToxiResponse};
+use crate::error::Result;
 
-impl<S> Server<S>
-where
-    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
-    S::Future: Send + 'static,
-{
+impl<S: crate::service::HttpService> Server<S> {
     /// address, from one certificate.
     ///
     /// Deprecated. Run the two listeners yourself: the TCP half is a

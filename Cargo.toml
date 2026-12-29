@@ -42,8 +42,9 @@ serde_json = "1.0.145"
 serde_urlencoded = "0.7.1"
 thiserror = "2.0.17"
 tokio = { version = "1.48.0", features = ["rt-multi-thread", "net", "macros", "signal", "sync", "time", "io-util"] }
-# Only `tower::Layer` is used, from the base crate.
-tower = { version = "0.5.2", default-features = false }
+# Layer, plus the timeout and load-shed error types so a layer that fails
+# answers 408 or 503. Both are already in the tree under tokio.
+tower = { version = "0.5.2", default-features = false, features = ["timeout", "load-shed"] }
 tower-service = "0.3.3"
 # The provider comes from this crate's own tls-ring / tls-aws-lc features,
 # so only the one that was asked for is compiled.
@@ -73,6 +74,10 @@ env_logger = "0.11"
 divan = { package = "codspeed-divan-compat", version = "5" }
 serde_urlencoded = "0.7.1"
 prost = "0.13"
+# tests/tower_http.rs: each layer around a Router, on a real socket
+tower = { version = "0.5.2", features = ["limit", "load-shed", "timeout", "util"] }
+tower-http = { version = "0.6.7", features = ["compression-gzip", "cors", "limit", "set-header", "timeout", "trace"] }
+tracing = "0.1"
 # a real WebTransport client for tests/webtransport.rs
 wtransport = { version = "0.7", default-features = false, features = ["ring"] }
 

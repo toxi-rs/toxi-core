@@ -32,11 +32,7 @@ type Handler = Arc<dyn Fn(WebTransportSession) -> BoxFuture + Send + Sync>;
 pub(crate) type Routes = Arc<HashMap<String, Handler>>;
 type Stream = RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
-impl<S> Http3Server<S>
-where
-    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
-    S::Future: Send + 'static,
-{
+impl<S: crate::service::HttpService> Http3Server<S> {
     /// Accept WebTransport sessions on `path`. Needs the `webtransport`
     /// feature.
     ///

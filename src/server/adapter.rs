@@ -68,15 +68,17 @@ impl<S> BodyAdapter<S> {
 
 impl<S> Service<hyper::Request<hyper::body::Incoming>> for BodyAdapter<S>
 where
-    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + 'static,
+    S: Service<ToxiRequest> + Clone + Send + 'static,
     S::Future: Send + 'static,
+    S::Response: crate::service::IntoServiceResponse,
+    S::Error: Into<crate::service::BoxError> + 'static,
 {
     type Response = hyper::Response<crate::types::BoxBody>;
     type Error = Error;
     type Future = Pin<Box<dyn std::future::Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
+        self.inner.poll_ready(cx).map_err(crate::service::into_error)
     }
 
     fn call(&mut self, req: hyper::Request<hyper::body::Incoming>) -> Self::Future {
@@ -117,13 +119,16 @@ where
         Box::pin(async move {
             match fut.await {
                 Ok(response) => {
-                    let mut hyper_response: hyper::Response<crate::types::BoxBody> = response.into();
+                    use crate::service::IntoServiceResponse;
+                    let mut hyper_response: hyper::Response<crate::types::BoxBody> =
+                        response.into_service_response().into();
                     if let (Some(cors), Some(r)) = (&cors, &cors_req) {
                         cors.apply(hyper_response.headers_mut(), r);
                     }
                     Ok(hyper_response)
                 },
                 Err(error) => {
+                    let error = crate::service::into_error(error);
                     log_failure(&method, &uri, &error);
 
                     // Whatever the protocol, a failure reads the same. This

@@ -66,11 +66,13 @@
 //! router.get("/", show);
 //! ```
 //!
-//! [`Router::layer`] takes a `tower::Layer` whose output is an [`Endpoint`](crate::router::Endpoint),
-//! applied to every route registered after it. A layer that changes the
-//! response body type cannot be one, so `tower-http`'s compression and CORS
-//! layers go around the whole router with `ServiceBuilder` instead. CORS
-//! specifically belongs on the server, where it reaches error responses too.
+//! [`Router::layer`] takes any tower or tower-http layer and wraps the
+//! whole router in it: every route, whenever it was registered, and the
+//! misses too. A layer whose service is an
+//! [`Endpoint`](crate::router::Endpoint) instead wraps each route
+//! registered after it. A router is also a `tower::Service` from
+//! `http::Request<B>` to `http::Response<Body>`, so `ServiceBuilder` takes
+//! it as it is. See [`service`](crate::service).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -88,10 +90,12 @@ mod cors;
 #[cfg(feature = "openapi")]
 pub mod describe;
 mod handler;
+mod layer;
 mod tree;
 
 pub use cors::CorsConfig;
-pub use handler::{handler_fn, Endpoint, EndpointService, Handler, IntoHandler, IntoHandlerResult};
+pub use handler::{handler_fn, Endpoint, EndpointFuture, EndpointService, Handler, IntoHandler, IntoHandlerResult};
+pub use layer::{EachRoute, RouterLayer, WholeRouter};
 pub(crate) use handler::HandlerService;
 
 use tree::{Lookup, Tree};
@@ -120,6 +124,9 @@ pub struct Router {
     // own what it reads. Behind an Arc that clone is an atomic increment;
     // as a bare Vec it was a heap allocation per request.
     middleware: Arc<Vec<Middleware>>,
+    // tower layers around the whole router. None, the common case, costs
+    // nothing to clone.
+    outer: Option<Arc<layer::OuterStack>>,
     #[cfg(feature = "openapi")]
     described: Arc<Vec<describe::RouteInfo>>,
 }
@@ -136,6 +143,7 @@ impl Router {
             routes: Arc::new(Tree::new()),
             extensions: None,
             middleware: Arc::new(Vec::new()),
+            outer: None,
             #[cfg(feature = "openapi")]
             described: Arc::new(Vec::new()),
         }
@@ -155,6 +163,7 @@ impl Router {
             .extensions
             .get_or_insert_with(|| Arc::new(http::Extensions::new()));
         Arc::make_mut(store).insert(state);
+        self.touched();
     }
 
     /// Register a handler for `GET` requests at the given path.
@@ -202,43 +211,51 @@ impl Router {
         self.add_route(Method::PATCH, path, handler);
     }
 
-    /// Add a middleware layer to all routes in the router.
+    /// Wrap the router in a layer.
     ///
-    /// The layer must implement `tower::Layer<EndpointService>` and return a new `Endpoint`.
+    /// Any tower or tower-http layer works, and wraps the whole router:
+    /// every route whenever it was registered, and the misses (404, 405,
+    /// a CORS preflight) too. The first layer added is the outermost.
     ///
-    /// # Limitations
-    ///
-    /// Body-type-changing middleware (like `CorsLayer` and `CompressionLayer` from tower-http)
-    /// **cannot** be used with this method. These middleware change the HTTP response body type,
-    /// which is incompatible with the `Endpoint` trait that expects `ToxiResponse`.
-    ///
-    /// For such middleware, use `ServiceBuilder` instead. This one stays
-    /// `ignore`: `tower` is taken here with default features off, for
-    /// `Layer` alone, and `tower-http` is not a dependency at all, so
-    /// neither name resolves in this crate's own build.
     /// ```rust,ignore
-    /// let service = ServiceBuilder::new()
+    /// use std::time::Duration;
+    /// use tower_http::{compression::CompressionLayer, cors::CorsLayer, timeout::TimeoutLayer};
+    ///
+    /// let mut router = Router::new()
     ///     .layer(CorsLayer::permissive())
     ///     .layer(CompressionLayer::new())
-    ///     .service(router);
+    ///     .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(10)));
+    /// router.get("/", hello);
+    /// Server::new(router).listen(8080).await
     /// ```
-    pub fn layer<L>(mut self, layer: L) -> Self
+    ///
+    /// (`ignore` only because tower-http is not a dependency of this
+    /// crate; `tests/tower_http.rs` runs the same thing.)
+    ///
+    /// The layers see a miss or a handler error as the response it
+    /// becomes, so CORS headers and compression reach a 404 too, and
+    /// [`handle`](Self::handle) on a layered router answers it as `Ok`.
+    ///
+    /// A layer whose service implements [`Endpoint`] is the other kind:
+    /// it wraps each route registered after it and nothing else. Tower
+    /// layers always sit outside those.
+    ///
+    /// An error a layer returns, a timeout from `tower::timeout` say,
+    /// becomes a response with the status it means; see
+    /// [`service::into_error`](crate::service::into_error).
+    pub fn layer<L, M>(mut self, layer: L) -> Self
     where
-        L: tower::Layer<EndpointService> + Send + Sync + 'static,
-        L::Service: Endpoint,
+        L: RouterLayer<M>,
     {
-        let layer = Arc::new(layer);
-        Arc::make_mut(&mut self.middleware).push(Arc::new(move |endpoint| {
-            Arc::new(layer.layer(EndpointService(endpoint)))
-        }));
+        layer.add_to(&mut self);
+        self.touched();
         self
     }
 
     /// Alias for `.layer()`.
-    pub fn with_layer<L>(self, layer: L) -> Self
+    pub fn with_layer<L, M>(self, layer: L) -> Self
     where
-        L: tower::Layer<EndpointService> + Send + Sync + 'static,
-        L::Service: Endpoint,
+        L: RouterLayer<M>,
     {
         self.layer(layer)
     }
@@ -261,6 +278,7 @@ impl Router {
         self.describe_route::<H, Args>(&method, path);
 
         Arc::make_mut(&mut self.routes).insert(method, path, endpoint);
+        self.touched();
     }
 
     #[cfg(feature = "openapi")]
@@ -289,7 +307,31 @@ impl Router {
     /// Produces `405 Method Not Allowed` when the path is routable under some
     /// other method, a bare `204` for an unhandled CORS preflight, and
     /// `404 Not Found` otherwise.
-    pub async fn handle(&self, mut req: ToxiRequest) -> Result<ToxiResponse> {
+    pub async fn handle(&self, req: ToxiRequest) -> Result<ToxiResponse> {
+        match &self.outer {
+            None => self.dispatch(req).await,
+            Some(outer) => self.stack(outer).call(req).await,
+        }
+    }
+
+    /// [`handle`](Self::handle), with a failure turned into its response
+    /// and logged. This is what a layer around the router sees, so a 404
+    /// or a handler error gets its CORS headers, its compression, its
+    /// trace span like any other response.
+    pub(crate) async fn answer(&self, req: ToxiRequest) -> ToxiResponse {
+        let method = req.method().clone();
+        let uri = req.uri().clone();
+        match self.handle(req).await {
+            Ok(res) => res,
+            Err(e) => {
+                crate::server::adapter::log_failure(&method, &uri, &e);
+                ToxiResponse::from(e)
+            }
+        }
+    }
+
+    /// The route lookup and the handler, with no tower layers.
+    async fn dispatch(&self, mut req: ToxiRequest) -> Result<ToxiResponse> {
         let method = req.method().clone();
 
         // The lookup borrows the route tree, not the request, so the borrow of
@@ -348,8 +390,15 @@ impl Router {
     }
 }
 
-impl Service<ToxiRequest> for Router {
-    type Response = ToxiResponse;
+/// A router is a `tower::Service` from `http::Request<B>`, for any body
+/// of bytes, to `http::Response<Body>`: the shape tower-http layers wrap.
+/// A request that already carries a [`Body`](crate::Body) is not rebuilt.
+impl<B> Service<http::Request<B>> for Router
+where
+    B: http_body::Body<Data = bytes::Bytes> + Send + 'static,
+    B::Error: Into<crate::service::BoxError>,
+{
+    type Response = http::Response<crate::types::Body>;
     type Error = Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response>> + Send>>;
 
@@ -357,11 +406,10 @@ impl Service<ToxiRequest> for Router {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, req: ToxiRequest) -> Self::Future {
+    fn call(&mut self, req: http::Request<B>) -> Self::Future {
         let router = self.clone();
-        Box::pin(async move {
-            router.handle(req).await
-        })
+        let req = crate::service::into_toxi_request(req);
+        Box::pin(async move { router.handle(req).await.map(ToxiResponse::into_inner) })
     }
 }
 

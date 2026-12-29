@@ -466,3 +466,15 @@ mod tests {
         assert!(two().is_err());
     }
 }
+
+/// A request body that failed while being read. A limit set by a layer
+/// under the router (tower-http's `RequestBodyLimitLayer`) is a 413, the
+/// rest is a 500.
+pub(crate) fn body_read_error(e: crate::types::BodyError) -> Error {
+    match crate::service::classify(&e) {
+        Some(http::StatusCode::PAYLOAD_TOO_LARGE) => {
+            Error::PayloadTooLarge(format!("body is larger than the limit: {e}"))
+        }
+        _ => Error::InternalServerError(format!("Failed to read body: {e}")),
+    }
+}

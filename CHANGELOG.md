@@ -34,10 +34,16 @@ which remains the full documentation hub.
 - Unix domain sockets: on unix, `Server::listen("unix:/path")` or a `Path` serves on a socket file with the same connection cap, timeouts, graceful shutdown and HTTP versions as TCP. A socket file left by a process that is gone is replaced, a live one is refused, and the file is removed at shutdown. `Server::unix_socket_mode` sets its permissions. `ListenAddr::listen_target` and `ListenTarget` say which kind of address was given. See `docs/server.md`.
 - Automatic HTTPS behind the `acme` feature: `SecureServer::auto_tls` gets a certificate from Let's Encrypt or any ACME directory, answers the TLS-ALPN-01 challenge on its own listener (or HTTP-01 with `AutoTls::http01`), caches the account and certificate on disk, serves the cached certificate from the first connection and renews in the background without a restart. A failed renewal keeps the current certificate and logs the error. `AutoTls::rustls_config` hands the same certificate to `Http3Server`. Works with both `tls-ring` and `tls-aws-lc`. See `docs/acme.md`.
 - WebTransport behind the `webtransport` feature: `Http3Server::webtransport(path, handler)` accepts sessions with bidirectional and unidirectional streams in both directions, datagrams, and `close`/`closed`. Ordinary requests keep reaching the router. See `docs/webtransport.md`.
+- tower and tower-http layers wrap a `Router` directly. `Router::layer` takes any of them (compression, CORS, trace, timeout, body limit, set-header, concurrency limit) and puts it around the whole router, misses included; `ServiceBuilder::new().layer(..).service(router)` works too, and `Server::new`, `SecureServer::new`, `Http3Server::new` and the serverless entry points take the result. Handlers are unchanged. A layer's error is answered with its status: 408 for a timeout, 503 for load shedding, 413 for a body over the limit. See the new `service` module and `docs/routing.md`.
+- `Body::wrap` takes any body of bytes, `Sync` or not, and hands a `Body` back as itself with no allocation.
+- `service::HttpService`, the trait `Server::new` asks for, and `service::IntoServiceResponse`, for middleware that sits on top of a router.
 - `Response` (`ToxiResponse`) implements `Debug`, showing the status, version, headers and the body's kind and length, never the body bytes.
 
 ### Changed
 
+- **Breaking:** a `Router`, as a `tower::Service`, takes `http::Request<B>` for any body of bytes and answers `http::Response<Body>` rather than `ToxiResponse`. Middleware written over a router with `S: Service<Request, Response = ToxiResponse>` should ask for `S::Response: IntoServiceResponse` (or `Into<Response>`) instead. `Router::handle` still returns a `Response`.
+- **Breaking:** `EndpointService` answers `http::Response<Body>` as a `tower::Service`. Through the `Endpoint` trait it is unchanged.
+- `Router::layer` and `with_layer` take a second, inferred type parameter. Calls are written the same way.
 - A handler argument only has to be `Send`, not `Sync`, so an extractor can hand out a pooled connection that is not `Sync`, such as Diesel's `SqliteConnection` or sqlx's `AnyConnection`.
 - HTTP/3 runs on `h3` 0.0.9 and `h3-quinn` 0.0.12.
 - **Breaking:** the request body extractor is now `RawBody<T>`. `Body` at the crate root is the body type.

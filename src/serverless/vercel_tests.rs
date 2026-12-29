@@ -54,7 +54,7 @@ impl Runtime {
         router.get("/stream", stream);
         let path = sock.clone();
         tokio::spawn(async move {
-            native(Server::new(router), &path, port, Instant::now()).await.unwrap();
+            native(Server::new(crate::service::HttpService::into_http_service(router)), &path, port, Instant::now()).await.unwrap();
         });
 
         let (conn, _) = listener.accept().await.unwrap();

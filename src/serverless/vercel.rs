@@ -55,21 +55,14 @@ pub fn in_vercel() -> bool {
 ///     toxi_core::serverless::vercel::serve(router).await
 /// }
 /// ```
-pub async fn serve<S>(service: S) -> Result<()>
-where
-    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
-    S::Future: Send + 'static,
-{
+pub async fn serve<S: crate::service::HttpService>(service: S) -> Result<()> {
     serve_with(Server::new(service)).await
 }
 
 /// [`serve`] with a `Server` you configured: body limit, CORS, timeouts.
 /// Worker count and the listen address are chosen here.
-pub async fn serve_with<S>(server: Server<S>) -> Result<()>
-where
-    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
-    S::Future: Send + 'static,
-{
+pub async fn serve_with<S: crate::service::HttpService>(server: Server<S>) -> Result<()> {
+    let server = server.map_service(S::into_http_service);
     let began = Instant::now();
     // Behind Vercel's proxy, in a container, or `PORT=8080 cargo run`.
     if let Some(port) = env_port("PORT") {

@@ -30,15 +30,7 @@ pub struct Http3Server<S> {
     pub(crate) webtransport: crate::server::webtransport::Routes,
 }
 
-impl<S> Http3Server<S>
-where
-    S: Service<ToxiRequest, Response = ToxiResponse, Error = crate::error::Error>
-        + Clone
-        + Send
-        + Sync
-        + 'static,
-    S::Future: Send + 'static,
-{
+impl<S: crate::service::HttpService> Http3Server<S> {
     pub fn new(service: S) -> Self {
         Self {
             service,
@@ -87,7 +79,7 @@ where
         log::info!("Listening on https://{addr} (HTTP/3)");
 
         while let Some(incoming) = endpoint.accept().await {
-            let service = self.service.clone();
+            let service = self.service.clone().into_http_service();
             let max_body = self.max_body;
             #[cfg(feature = "webtransport")]
             let routes = self.webtransport.clone();
@@ -108,7 +100,7 @@ where
                     }
                     return;
                 }
-                if let Err(e) = Self::handle_connection(conn, service, max_body).await {
+                if let Err(e) = Http3Server::<S::Service>::handle_connection(conn, service, max_body).await {
                     log::debug!("h3 connection ended: {e}");
                 }
             });
@@ -117,6 +109,13 @@ where
         Ok(())
     }
 
+}
+
+impl<S> Http3Server<S>
+where
+    S: Service<ToxiRequest, Response = ToxiResponse, Error = crate::error::Error> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+{
     async fn handle_connection(quic_conn: quinn::Connection, service: S, max_body: usize) -> Result<()> {
         let peer = peer_of(&quic_conn);
 
@@ -193,7 +192,11 @@ where
         let method = toxi_req.method().clone();
         let uri = toxi_req.uri().clone();
 
-        let response = match service.call(toxi_req).await {
+        let called = match crate::service::ready(&mut service).await {
+            Ok(()) => service.call(toxi_req).await,
+            Err(e) => Err(e),
+        };
+        let response = match called {
             Ok(r) => r,
             Err(e) => {
                 crate::server::adapter::log_failure(&method, &uri, &e);

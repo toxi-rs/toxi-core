@@ -58,11 +58,8 @@ fn runtime_addr() -> Result<String> {
 /// Returns only on a runtime API failure. A handler that returns an error
 /// becomes a response, not a function error, because an HTTP caller wants a
 /// status code and a retry of a 404 helps nobody.
-pub async fn serve<S>(service: S) -> Result<()>
-where
-    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + 'static,
-    S::Future: Send + 'static,
-{
+pub async fn serve<S: crate::service::HttpService>(service: S) -> Result<()> {
+    let service = service.into_http_service();
     let mut client = Client::new(runtime_addr()?);
     loop {
         let (invocation, event) = match next(&mut client).await {
@@ -182,7 +179,7 @@ where
         }
     };
 
-    let response = match service.call(request).await {
+    let response = match crate::service::ready_then_call(&mut service, request).await {
         Ok(response) => response.into_inner(),
         Err(e) => {
             // The error's own status, and a generic body. An internal

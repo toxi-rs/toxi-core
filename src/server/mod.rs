@@ -1,8 +1,9 @@
 //! Binding a port and serving what arrives on it.
 //!
-//! [`Server`] wraps anything that is a `tower::Service` from
-//! [`ToxiRequest`] to [`ToxiResponse`], which a [`Router`](crate::Router)
-//! is. Every setting is a builder method and every one has a default, so
+//! [`Server`] serves anything that is a `tower::Service` from a request to
+//! an `http::Response<B>` or a [`ToxiResponse`]: a [`Router`](crate::Router),
+//! or a router under tower and tower-http layers (see
+//! [`service`](crate::service)). Every setting is a builder method and every one has a default, so
 //! `Server::new(router).listen(8080)` is a complete server.
 //!
 //! ```rust,no_run
@@ -59,6 +60,7 @@ use crate::error::{Error, Result};
 use crate::types::{ToxiRequest, ToxiResponse};
 use crate::router::CorsConfig;
 use tower_service::Service;
+use crate::service::HttpService;
 
 
 
@@ -162,12 +164,11 @@ pub struct Server<S> {
     idle_exit: Option<std::time::Duration>,
 }
 
-impl<S> Server<S>
-where
-    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
-    S::Future: Send + 'static,
-{
+impl<S: HttpService> Server<S> {
     /// Create a new `Server` wrapping the given service.
+    ///
+    /// A [`Router`](crate::Router) is one, and so is a router under any
+    /// stack of tower or tower-http layers; see [`HttpService`].
     ///
     /// Default settings:
     /// - HTTP version: HTTP/1.1
@@ -229,7 +230,7 @@ where
             Some(chosen) => chosen?,
             None => ListenTarget::Tcp(configured_addr()?),
         };
-        self.serve_on(addr).await
+        self.map_service(S::into_http_service).serve_on(addr).await
     }
 
     /// Bind the given address and serve requests.
@@ -244,9 +245,15 @@ where
     pub async fn listen(mut self, addr: impl ListenAddr) -> Result<()> {
         let addr = addr.listen_target()?;
         self.addr = None;
-        self.serve_on(addr).await
+        self.map_service(S::into_http_service).serve_on(addr).await
     }
+}
 
+impl<S> Server<S>
+where
+    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+{
     /// Bind a resolved address and serve requests.
     async fn serve_on(self, addr: ListenTarget) -> Result<()> {
         #[cfg(feature = "idle-exit")]

@@ -188,10 +188,68 @@ router.get("/", show);
 
 ## Middleware layers
 
-`Router::layer(layer)` applies a `tower::Layer` to every route registered
-after the call. `with_layer` is an alias. Layers that change the response
-body type, such as compression from `tower-http`, go around the whole router
-with `ServiceBuilder` instead.
+A router is a `tower::Service` from `http::Request<B>` to
+`http::Response<Body>`, so tower and tower-http layers wrap it as it is.
+`Router::layer` takes one and puts it around the whole router: every route,
+whenever it was registered, and the misses too. The first layer added is
+the outermost. `with_layer` is an alias.
+
+```rust,ignore
+use std::time::Duration;
+use tower_http::{
+    compression::CompressionLayer, cors::CorsLayer, limit::RequestBodyLimitLayer,
+    timeout::TimeoutLayer, trace::TraceLayer,
+};
+
+let mut router = Router::new()
+    .layer(TraceLayer::new_for_http())
+    .layer(CorsLayer::permissive())
+    .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(10)))
+    .layer(RequestBodyLimitLayer::new(1024 * 1024))
+    .layer(CompressionLayer::new());
+router.get("/", hello);
+
+Server::new(router).listen(8080).await
+```
+
+The same layers work in a `ServiceBuilder` around the router, and
+`Server::new` takes the result:
+
+```rust,ignore
+let app = tower::ServiceBuilder::new()
+    .layer(TraceLayer::new_for_http())
+    .layer(CompressionLayer::new())
+    .service(router);
+
+Server::new(app).listen(8080).await
+```
+
+The difference is what happens when a request fails. Under
+`Router::layer`, a 404, a 405 or a handler error has already become its
+response, so CORS headers and compression reach it like any other. In a
+`ServiceBuilder`, the failure passes the layers as an error and the server
+writes it afterwards.
+
+An error a layer returns is answered with the status it means: tower's
+timeout is a 408, load shedding a 503, a body over
+`RequestBodyLimitLayer`'s limit a 413 (whether it declared its length or
+not), anything else a 500.
+
+Handlers do not change: they return a `Response` as before.
+
+A router takes a request with any body, so tower's `ServiceExt`
+adapters called on one need the request type named:
+`ServiceExt::<Request>::map_response(router, |res| ..)`. `ServiceBuilder`
+and `Server::new` need nothing extra.
+
+A layer whose service implements `Endpoint` is the other kind. It wraps
+each route registered after it and nothing else, which is how a guard for
+some routes but not others is written. Tower layers always sit outside
+those.
+
+(The examples are `ignore` because tower-http is not a dependency of this
+crate. `tests/tower_http.rs` runs every one of these layers both ways over
+a real socket.)
 
 ## CORS
 

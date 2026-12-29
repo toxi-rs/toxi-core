@@ -27,7 +27,7 @@ impl RequestExt for ToxiRequest {
     async fn body_bytes(&mut self) -> Result<bytes::Bytes> {
         let body = self.body_mut();
         let collected = body.collect().await
-            .map_err(|e| Error::InternalServerError(format!("Failed to read body: {}", e)))?;
+            .map_err(crate::error::body_read_error)?;
         Ok(collected.to_bytes())
     }
 

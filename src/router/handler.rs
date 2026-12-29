@@ -12,6 +12,9 @@ use crate::types::{ToxiRequest, ToxiResponse};
 #[cfg(feature = "openapi")]
 use super::describe::{Input, Output};
 
+/// The future an [`Endpoint`] returns.
+pub type EndpointFuture = Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>>;
+
 /// Trait for type-erased handlers stored in the router
 pub trait Endpoint: Send + Sync + 'static {
     fn call(&self, req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>>;
@@ -35,17 +38,25 @@ impl Clone for EndpointService {
     }
 }
 
-impl Service<ToxiRequest> for EndpointService {
-    type Response = ToxiResponse;
+/// Speaks `http::Request<B>` to `http::Response<Body>`, so a tower-http
+/// layer given to [`Router::layer`](crate::Router::layer) can wrap it.
+impl<B> Service<http::Request<B>> for EndpointService
+where
+    B: http_body::Body<Data = bytes::Bytes> + Send + 'static,
+    B::Error: Into<crate::service::BoxError>,
+{
+    type Response = http::Response<crate::types::Body>;
     type Error = Error;
-    type Future = Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>>;
+    type Future = futures_util::future::MapOk<EndpointFuture, fn(ToxiResponse) -> http::Response<crate::types::Body>>;
 
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, req: ToxiRequest) -> Self::Future {
-        self.0.call(req)
+    fn call(&mut self, req: http::Request<B>) -> Self::Future {
+        use futures_util::TryFutureExt;
+        let req = crate::service::into_toxi_request(req);
+        Endpoint::call(&*self.0, req).map_ok(ToxiResponse::into_inner as fn(_) -> _)
     }
 }
 
@@ -54,13 +65,6 @@ impl Endpoint for EndpointService {
         self.0.call(req)
     }
 }
-
-// Note: tower-http middleware like Cors and Compression change the response body type,
-// so they cannot be used as Endpoint-level middleware. They should be applied at the
-// Server level instead, after body type conversion.
-//
-// For CORS at the router level, use custom middleware that only modifies headers
-// without changing the body type.
 
 /// What a handler is allowed to return.
 ///

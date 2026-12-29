@@ -22,11 +22,11 @@ async fn slow() -> Result<Response> {
     Ok(Response::text("done"))
 }
 
-fn serving(cap: Option<usize>) -> Serving<Router> {
+fn serving(cap: Option<usize>) -> Serving<<Router as crate::service::HttpService>::Service> {
     let mut router = Router::new();
     router.get("/", slow);
     Serving {
-        service: router,
+        service: crate::service::HttpService::into_http_service(router),
         cors: None,
         resolved_cors: None,
         http_version: HttpVersion::Http1,

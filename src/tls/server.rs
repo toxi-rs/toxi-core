@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use tower_service::Service;
 
 use super::accept::{tls_accept_loop, Secured};
 use super::TlsConfig;
@@ -20,7 +19,6 @@ use crate::error::{Error, Result};
 use crate::router::CorsConfig;
 use crate::server::accept;
 use crate::server::{HttpVersion, DEFAULT_SHUTDOWN_GRACE};
-use crate::types::{ToxiRequest, ToxiResponse};
 
 
 /// Server builder with HTTPS support
@@ -43,11 +41,7 @@ pub struct SecureServer<S> {
     auto_tls: Option<super::AutoTls>,
 }
 
-impl<S> SecureServer<S>
-where
-    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
-    S::Future: Send + 'static,
-{
+impl<S: crate::service::HttpService> SecureServer<S> {
     /// Create a new `SecureServer` wrapping the given service.
     ///
     /// By default no TLS is configured and ALPN offers both versions.
@@ -283,7 +277,7 @@ where
         );
 
         let secured = Secured {
-            service: self.service.clone(),
+            service: self.service.clone().into_http_service(),
             acceptor,
             http_version: self.http_version,
             cors: self.cors.clone(),

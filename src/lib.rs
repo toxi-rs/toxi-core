@@ -118,6 +118,9 @@ pub mod params;
 /// Extension trait for `Request` with body-reading helpers.
 pub mod request;
 
+/// Tower and tower-http layers around a Router or a Server.
+pub mod service;
+
 /// Response constructors and helpers.
 ///
 /// Provides [`ToxiResponse::json`], [`ToxiResponse::text`], [`ToxiResponse::html`],

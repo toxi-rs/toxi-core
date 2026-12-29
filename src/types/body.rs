@@ -195,6 +195,41 @@ impl Body {
         Body::Boxed(body.map_err(Into::into).boxed())
     }
 
+    /// Any body of bytes, `Sync` or not. A [`Body`] comes back as itself
+    /// with no allocation; anything else is boxed once.
+    ///
+    /// This is how a response from a tower-http layer, whose body is the
+    /// layer's own type, becomes one the server can write.
+    ///
+    /// ```rust
+    /// use toxi_core::Body;
+    /// use http_body::Body as _;
+    ///
+    /// let own = Body::wrap(Body::from("hi"));
+    /// assert!(matches!(own, Body::Full(_)));
+    ///
+    /// let other = Body::wrap(http_body_util::Full::new(bytes::Bytes::from("hi")));
+    /// assert_eq!(other.size_hint().exact(), Some(2));
+    /// ```
+    #[inline]
+    pub fn wrap<B>(body: B) -> Self
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        match crate::service::same::<B, Body>(body) {
+            std::result::Result::Ok(own) => own,
+            std::result::Result::Err(other) => {
+                use http_body_util::BodyExt;
+                Body::Boxed(
+                    SyncBody(std::sync::Mutex::new(Box::pin(other)))
+                        .map_err(BodyError::new)
+                        .boxed(),
+                )
+            }
+        }
+    }
+
     /// A body that produces nothing and fails.
     ///
     /// For the case where the handler already knows the response cannot be
@@ -347,5 +382,31 @@ impl http_body::Body for Body {
             Body::Failed(_) => http_body::SizeHint::default(),
             Body::Boxed(inner) => inner.size_hint(),
         }
+    }
+}
+
+/// Makes a body that is only `Send` usable where `Sync` is asked for. The
+/// lock is only taken for `size_hint` and `is_end_stream`; polling goes
+/// through `&mut` and never touches it.
+struct SyncBody<B>(std::sync::Mutex<std::pin::Pin<Box<B>>>);
+
+impl<B: http_body::Body> http_body::Body for SyncBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<B::Data>, B::Error>>> {
+        let inner = self.get_mut().0.get_mut().unwrap_or_else(|p| p.into_inner());
+        inner.as_mut().poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.lock().map(|b| b.is_end_stream()).unwrap_or(false)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.0.lock().map(|b| b.size_hint()).unwrap_or_default()
     }
 }

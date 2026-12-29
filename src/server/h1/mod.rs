@@ -229,7 +229,7 @@ where
         let uri = request.uri().clone();
         let cors_req = cors.map(|_| crate::server::adapter::CorsRequest::from_headers(request.headers()));
 
-        let (status, mut headers, payload) = match service.call(request).await {
+        let (status, mut headers, payload) = match crate::service::ready_then_call(service, request).await {
             Ok(response) => {
                 let (parts, body) = response.0.into_parts();
                 // Bytes already in hand go out in one write with a length,
