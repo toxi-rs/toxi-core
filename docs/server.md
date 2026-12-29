@@ -199,6 +199,9 @@ tokio::select! {
 ```
 
 `create_tls_config` takes PEM text, and the key must be PKCS#8.
+`Http3Server::listen_tls(addr, &tls_config)` takes the same `TlsConfig` as
+`SecureServer` instead, file paths and client certificate settings
+included. See [tls.md](tls.md#client-certificates-mtls).
 
 Limits of HTTP/3 today:
 

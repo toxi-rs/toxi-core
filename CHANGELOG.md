@@ -28,6 +28,7 @@ which remains the full documentation hub.
 - `tls::ClientTls`, shared by the HTTP and gRPC clients, and `tls::default_provider`.
 - `tls-ring` (default) and `tls-aws-lc` features to choose the crypto provider.
 - `Http3Server::with_body_limit`.
+- Client certificates over HTTP/3: `Http3Server::listen_tls` takes the same `TlsConfig` as `SecureServer`, so `require_client_auth` and `request_client_auth` work on both, and the verified chain reaches handlers as `PeerIdentity`. `http3_server::create_tls_config_with_client_auth` does the same from PEM text.
 - Unix domain sockets: on unix, `Server::listen("unix:/path")` or a `Path` serves on a socket file with the same connection cap, timeouts, graceful shutdown and HTTP versions as TCP. A socket file left by a process that is gone is replaced, a live one is refused, and the file is removed at shutdown. `Server::unix_socket_mode` sets its permissions. `ListenAddr::listen_target` and `ListenTarget` say which kind of address was given. See `docs/server.md`.
 - `Response` (`ToxiResponse`) implements `Debug`, showing the status, version, headers and the body's kind and length, never the body bytes.
 

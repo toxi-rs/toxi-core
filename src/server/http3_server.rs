@@ -47,6 +47,24 @@ where
         self
     }
 
+    /// Serve on `addr` with a [`TlsConfig`](crate::tls::TlsConfig), the
+    /// same type [`SecureServer`](crate::tls::SecureServer) takes.
+    ///
+    /// Client certificates work as they do over TCP:
+    /// `require_client_auth` refuses a client without one signed by the
+    /// given CA, `request_client_auth` serves both, and a verified chain
+    /// reaches a handler as [`PeerIdentity`](crate::tls::PeerIdentity).
+    /// ALPN is set to `h3`.
+    pub async fn listen_tls(self, addr: SocketAddr, tls: &crate::tls::TlsConfig) -> Result<()> {
+        let config = tls.load_config_for_protocols(&[b"h3"])?;
+        self.listen(addr, config).await
+    }
+
+    /// Serve on `addr` with a rustls config you built.
+    ///
+    /// A config with a client certificate verifier asks for client
+    /// certificates, and a verified chain reaches handlers as
+    /// [`PeerIdentity`](crate::tls::PeerIdentity).
     pub async fn listen(self, addr: SocketAddr, mut tls_config: ServerConfig) -> Result<()> {
         // A QUIC handshake with no ALPN is rejected by every HTTP/3 client, so
         // set it here rather than trusting the caller to have done it.
@@ -82,6 +100,12 @@ where
     }
 
     async fn handle_connection(quic_conn: quinn::Connection, service: S, max_body: usize) -> Result<()> {
+        // rustls hands quinn the verified chain, if there was one
+        let peer = quic_conn
+            .peer_identity()
+            .and_then(|any| any.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok())
+            .map(|chain| crate::tls::PeerIdentity::new(*chain));
+
         let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(quic_conn))
             .await
             .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
@@ -90,6 +114,7 @@ where
             match h3_conn.accept().await {
                 Ok(Some(resolver)) => {
                     let service = service.clone();
+                    let peer = peer.clone();
                     // one task per stream. awaiting here instead served a
                     // connection's 64 streams one at a time.
                     tokio::spawn(async move {
@@ -100,7 +125,7 @@ where
                                 return;
                             }
                         };
-                        if let Err(e) = Self::handle_request(req, stream, service, max_body).await {
+                        if let Err(e) = Self::handle_request(req, stream, service, max_body, peer).await {
                             log::debug!("h3 request failed: {e}");
                         }
                     });
@@ -121,6 +146,7 @@ where
         mut stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
         mut service: S,
         max_body: usize,
+        peer: Option<crate::tls::PeerIdentity>,
     ) -> Result<()> {
         let (parts, _) = h3_request.into_parts();
 
@@ -143,7 +169,10 @@ where
         }
 
         let body = if buf.is_empty() { Body::empty() } else { Body::from(buf.freeze()) };
-        let toxi_req = Request::from_parts(parts, body);
+        let mut toxi_req = Request::from_parts(parts, body);
+        if let Some(peer) = peer {
+            toxi_req.extensions_mut().insert(peer);
+        }
 
         // Kept for the log line, which is written after the request has
         // been consumed and is the only place a 5xx's detail survives.
@@ -186,6 +215,25 @@ fn wrap<E: std::fmt::Display>(e: E) -> crate::error::Error {
 
 /// A rustls config for HTTP/3: the given certificate pair, ALPN `h3`.
 pub fn create_tls_config(cert_pem: &str, key_pem: &str) -> Result<ServerConfig> {
+    build_tls_config(cert_pem, key_pem, None)
+}
+
+/// [`create_tls_config`] that also checks client certificates against
+/// `auth`, the same [`ClientAuth`](crate::tls::ClientAuth) a
+/// [`TlsConfig`](crate::tls::TlsConfig) carries.
+pub fn create_tls_config_with_client_auth(
+    cert_pem: &str,
+    key_pem: &str,
+    auth: &crate::tls::ClientAuth,
+) -> Result<ServerConfig> {
+    build_tls_config(cert_pem, key_pem, Some(auth))
+}
+
+fn build_tls_config(
+    cert_pem: &str,
+    key_pem: &str,
+    auth: Option<&crate::tls::ClientAuth>,
+) -> Result<ServerConfig> {
     use rustls_pemfile::{certs, pkcs8_private_keys};
     use std::io::Cursor;
 
@@ -202,10 +250,15 @@ pub fn create_tls_config(cert_pem: &str, key_pem: &str) -> Result<ServerConfig> 
 
     // Named, not inferred. rustls infers from its own crate features, which
     // say nothing about which provider this crate chose.
-    let mut config = ServerConfig::builder_with_provider(crate::tls::default_provider())
+    let provider = crate::tls::default_provider();
+    let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?
-        .with_no_client_auth()
+        .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
+    let builder = match auth {
+        None => builder.with_no_client_auth(),
+        Some(auth) => builder.with_client_cert_verifier(crate::tls::client_verifier(auth, provider)?),
+    };
+    let mut config = builder
         .with_single_cert(cert_chain, rustls::pki_types::PrivateKeyDer::Pkcs8(keys.remove(0)))
         .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
 

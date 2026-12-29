@@ -103,7 +103,21 @@ Only put the CAs that should be allowed in the CA file.
 it returns 401. For SANs or other certificate fields, parse `leaf()` with an
 X.509 crate of your choice.
 
-Client certificates work over TCP only, not HTTP/3.
+HTTP/3 takes the same `TlsConfig`, client certificate settings included,
+through `Http3Server::listen_tls` (needs the `http3` feature):
+
+```rust,ignore
+use toxi_core::server::Http3Server;
+use toxi_core::tls::TlsConfig;
+
+let tls = TlsConfig::new("cert.pem", "key.pem").require_client_auth("client-ca.pem");
+Http3Server::new(router).listen_tls(addr, &tls).await?;
+```
+
+The table above holds for HTTP/3 too, and a verified chain reaches the
+handler as `PeerIdentity` the same way. With PEM text instead of paths,
+`http3_server::create_tls_config_with_client_auth(cert, key, &auth)` builds
+the config from a `ClientAuth`.
 
 On the client side, `ClientTls::client_auth_pem(cert, key)` attaches a
 client certificate for the HTTP client and the gRPC client. See

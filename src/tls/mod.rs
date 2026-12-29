@@ -166,7 +166,7 @@ pub fn default_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
 }
 
 /// A verifier over the caller's trust root.
-fn client_verifier(
+pub(crate) fn client_verifier(
     auth: &ClientAuth,
     provider: Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> {

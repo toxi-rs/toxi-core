@@ -54,4 +54,4 @@ jobs:
       # aws-lc-rs here, and an HTTP/3 listener is the one that touches all
       # of them.
       - name: Test HTTP/3 against the other crypto provider
-        run: cargo test --no-default-features --features http3,tls-aws-lc --test http3_tls
+        run: cargo test --no-default-features --features http3,tls-aws-lc --test http3_tls --test http3_mtls
