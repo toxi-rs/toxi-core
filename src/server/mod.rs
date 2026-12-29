@@ -111,6 +111,11 @@ pub mod http3_server;
 #[cfg(feature = "http3")]
 pub use http3_server::Http3Server;
 
+/// WebTransport sessions on the HTTP/3 server, with the `webtransport`
+/// feature.
+#[cfg(feature = "webtransport")]
+pub mod webtransport;
+
 pub(crate) mod accept;
 #[cfg(feature = "h1")]
 mod h1;

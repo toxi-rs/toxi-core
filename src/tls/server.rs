@@ -39,6 +39,8 @@ pub struct SecureServer<S> {
     shutdown_grace: Duration,
     drain_delay: Duration,
     raise_file_limit: bool,
+    #[cfg(feature = "acme")]
+    auto_tls: Option<super::AutoTls>,
 }
 
 impl<S> SecureServer<S>
@@ -65,12 +67,45 @@ where
             reuse_port: true,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             drain_delay: Duration::ZERO,
+            #[cfg(feature = "acme")]
+            auto_tls: None,
         }
     }
 
     /// Enable HTTPS with TLS certificates
     pub fn with_tls(mut self, tls_config: TlsConfig) -> Self {
         self.tls_config = Some(tls_config);
+        self.rustls_config = None;
+        #[cfg(feature = "acme")]
+        {
+            self.auto_tls = None;
+        }
+        self
+    }
+
+    /// Get the certificate from Let's Encrypt (or any ACME directory) and
+    /// keep it renewed. Needs the `acme` feature.
+    ///
+    /// ```rust,no_run
+    /// # use toxi_core::{tls::{AutoTls, SecureServer}, Router};
+    /// # async fn run(router: Router) -> toxi_core::Result<()> {
+    /// SecureServer::new(router)
+    ///     .auto_tls(AutoTls::new(["example.com"]).contact("admin@example.com"))
+    ///     .listen("0.0.0.0:443".parse().unwrap())
+    ///     .await
+    /// # }
+    /// ```
+    ///
+    /// The listener answers the TLS-ALPN-01 challenge on its own port, so
+    /// that port has to be 443 as the internet sees it. A cached
+    /// certificate is served from the first handshake; renewal runs in the
+    /// background and a failed one keeps the old certificate in service.
+    /// Replaces [`with_tls`](Self::with_tls) and
+    /// [`with_rustls_config`](Self::with_rustls_config).
+    #[cfg(feature = "acme")]
+    pub fn auto_tls(mut self, auto: impl Into<super::AutoTls>) -> Self {
+        self.auto_tls = Some(auto.into());
+        self.tls_config = None;
         self.rustls_config = None;
         self
     }
@@ -91,6 +126,10 @@ where
     pub fn with_rustls_config(mut self, config: rustls::ServerConfig) -> Self {
         self.rustls_config = Some(Box::new(config));
         self.tls_config = None;
+        #[cfg(feature = "acme")]
+        {
+            self.auto_tls = None;
+        }
         self
     }
 
@@ -201,6 +240,17 @@ where
         // Without a certificate there is no handshake to do, so hand the
         // whole thing to the cleartext server, which carries the same
         // settings and the HTTP/1.1 codec as well.
+        // held until listen returns: dropping the last handle stops renewal
+        #[cfg(feature = "acme")]
+        let _auto = match self.auto_tls.take() {
+            Some(auto) => {
+                self.rustls_config = Some(Box::new(auto.rustls_config(alpn)?));
+                auto.start()?;
+                Some(auto)
+            }
+            None => None,
+        };
+
         let server_config = match (self.tls_config.take(), self.rustls_config.take()) {
             (Some(tls_config), _) => tls_config.load_config_for_protocols(alpn)?,
             (None, Some(mut ready)) => {

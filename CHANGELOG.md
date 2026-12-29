@@ -30,10 +30,13 @@ which remains the full documentation hub.
 - `Http3Server::with_body_limit`.
 - Client certificates over HTTP/3: `Http3Server::listen_tls` takes the same `TlsConfig` as `SecureServer`, so `require_client_auth` and `request_client_auth` work on both, and the verified chain reaches handlers as `PeerIdentity`. `http3_server::create_tls_config_with_client_auth` does the same from PEM text.
 - Unix domain sockets: on unix, `Server::listen("unix:/path")` or a `Path` serves on a socket file with the same connection cap, timeouts, graceful shutdown and HTTP versions as TCP. A socket file left by a process that is gone is replaced, a live one is refused, and the file is removed at shutdown. `Server::unix_socket_mode` sets its permissions. `ListenAddr::listen_target` and `ListenTarget` say which kind of address was given. See `docs/server.md`.
+- Automatic HTTPS behind the `acme` feature: `SecureServer::auto_tls` gets a certificate from Let's Encrypt or any ACME directory, answers the TLS-ALPN-01 challenge on its own listener (or HTTP-01 with `AutoTls::http01`), caches the account and certificate on disk, serves the cached certificate from the first connection and renews in the background without a restart. A failed renewal keeps the current certificate and logs the error. `AutoTls::rustls_config` hands the same certificate to `Http3Server`. Works with both `tls-ring` and `tls-aws-lc`. See `docs/acme.md`.
+- WebTransport behind the `webtransport` feature: `Http3Server::webtransport(path, handler)` accepts sessions with bidirectional and unidirectional streams in both directions, datagrams, and `close`/`closed`. Ordinary requests keep reaching the router. See `docs/webtransport.md`.
 - `Response` (`ToxiResponse`) implements `Debug`, showing the status, version, headers and the body's kind and length, never the body bytes.
 
 ### Changed
 
+- HTTP/3 runs on `h3` 0.0.9 and `h3-quinn` 0.0.12.
 - **Breaking:** the request body extractor is now `RawBody<T>`. `Body` at the crate root is the body type.
 - **Breaking:** `Result<T>` is now `Result<T, E = Error>`, so it no longer hides `std::result::Result` from derive macros in the same module.
 - **Breaking:** a closure handler with a bare `Ok(..)` and no return type needs one now, or can return the `Response` directly.

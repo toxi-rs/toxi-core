@@ -15,6 +15,12 @@ mod accept;
 mod identity;
 mod server;
 
+/// Certificates from an ACME directory such as Let's Encrypt.
+#[cfg(feature = "acme")]
+pub mod acme;
+#[cfg(feature = "acme")]
+pub use acme::AutoTls;
+
 /// What an outbound TLS connection trusts, and what it presents.
 #[cfg(any(feature = "client", feature = "grpc"))]
 mod client;

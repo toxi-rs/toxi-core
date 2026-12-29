@@ -171,6 +171,11 @@ async fn serve_tls_connection<S>(
         }
     };
 
+    // a TLS-ALPN-01 validator only wants the handshake
+    if tls_stream.get_ref().1.alpn_protocol() == Some(b"acme-tls/1") {
+        return;
+    }
+
     // Both of these are read before the stream moves into TokioIo.
     let negotiated = if matches!(secured.http_version, HttpVersion::Auto) {
         match tls_stream.get_ref().1.alpn_protocol() {

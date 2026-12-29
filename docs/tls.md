@@ -42,6 +42,20 @@ certificates, a custom client verifier, or a fixed cipher list), call
 `with_rustls_config` instead of `with_tls`. If its ALPN list is empty, it
 is filled in from the HTTP version.
 
+## Certificates from Let's Encrypt
+
+With the `acme` feature, `auto_tls` gets a certificate for you and keeps
+it renewed:
+
+```rust,ignore
+SecureServer::new(router)
+    .auto_tls(AutoTls::new(["example.com"]).contact("admin@example.com"))
+    .listen("0.0.0.0:443".parse().unwrap())
+    .await
+```
+
+See [acme.md](acme.md) for what it needs and how renewal behaves.
+
 ## HTTP versions
 
 | `HttpVersion` | Offers |

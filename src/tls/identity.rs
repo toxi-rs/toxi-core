@@ -73,7 +73,7 @@ impl FromRequest for PeerIdentity {
 }
 
 /// One DER element: its tag, its contents, and whatever follows it.
-fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let tag = *input.first()?;
     let first = *input.get(1)?;
     let (len, start) = if first < 0x80 {

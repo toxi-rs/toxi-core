@@ -18,7 +18,7 @@ serde = { version = "1", features = ["derive"] }
 ```
 
 Optional features: `ws`, `grpc`, `multipart`, `client`, `lambda`, `serverless`, `idle-exit`, `http3`,
-`tls-aws-lc`. See [Feature flags](#feature-flags).
+`webtransport`, `acme`, `tls-aws-lc`. See [Feature flags](#feature-flags).
 
 ## Quick start
 
@@ -162,6 +162,8 @@ SIGTERM (finishing in-flight requests, up to 30 seconds). On unix,
 | `serverless` | no | Vercel Functions runtime |
 | `idle-exit` | no | Exit after a quiet spell, for hosts that restart on demand |
 | `http3` | no | HTTP/3 over QUIC |
+| `webtransport` | no | WebTransport sessions on HTTP/3 |
+| `acme` | no | Automatic HTTPS: certificates from Let's Encrypt, renewed for you |
 
 One TLS provider must be on. To use aws-lc-rs, turn default features off:
 
@@ -181,6 +183,8 @@ aws-lc-rs needs cmake and a C compiler; ring does not.
 | [Errors](https://github.com/toxi-rs/toxi-core/blob/main/docs/errors.md) | error types and what clients see |
 | [The server](https://github.com/toxi-rs/toxi-core/blob/main/docs/server.md) | workers, limits, timeouts, shutdown, HTTP/3 |
 | [TLS](https://github.com/toxi-rs/toxi-core/blob/main/docs/tls.md) | serving HTTPS |
+| [Automatic HTTPS](https://github.com/toxi-rs/toxi-core/blob/main/docs/acme.md) | certificates from Let's Encrypt, renewal |
+| [WebTransport](https://github.com/toxi-rs/toxi-core/blob/main/docs/webtransport.md) | sessions, streams and datagrams over HTTP/3 |
 | [gRPC](https://github.com/toxi-rs/toxi-core/blob/main/docs/grpc.md) | services, clients, reflection, health |
 | [HTTP client](https://github.com/toxi-rs/toxi-core/blob/main/docs/client.md) | requests, retries, circuit breaker |
 | [WebSocket](https://github.com/toxi-rs/toxi-core/blob/main/docs/websocket.md) | upgrading and using a socket |

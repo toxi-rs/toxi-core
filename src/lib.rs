@@ -293,4 +293,12 @@ mod prose {
     #[cfg(all(feature = "serverless", unix))]
     #[doc = include_str!("../docs/vercel.md")]
     pub struct Vercel;
+
+    #[cfg(feature = "acme")]
+    #[doc = include_str!("../docs/acme.md")]
+    pub struct Acme;
+
+    #[cfg(feature = "webtransport")]
+    #[doc = include_str!("../docs/webtransport.md")]
+    pub struct WebTransport;
 }

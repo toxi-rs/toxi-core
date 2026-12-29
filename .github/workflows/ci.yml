@@ -45,13 +45,52 @@ jobs:
         run: cargo check --all-targets --no-default-features --features tls-aws-lc
 
       - name: Check, everything that ships
-        run: cargo check --all-targets --features ws,grpc,multipart,client,lambda,serverless,idle-exit
+        run: cargo check --all-targets --features ws,grpc,multipart,client,lambda,serverless,idle-exit,acme,webtransport
 
       - name: Test
-        run: cargo test --features ws,grpc,multipart,client,lambda,serverless,idle-exit
+        run: cargo test --features ws,grpc,multipart,client,lambda,serverless,idle-exit,acme,webtransport
 
       # Every rustls user in the graph, quinn included, has to agree on
       # aws-lc-rs here, and an HTTP/3 listener is the one that touches all
       # of them.
       - name: Test HTTP/3 against the other crypto provider
-        run: cargo test --no-default-features --features http3,tls-aws-lc --test http3_tls --test http3_mtls
+        run: cargo test --no-default-features --features http3,webtransport,acme,tls-aws-lc --test http3_tls --test http3_mtls --test webtransport --test acme
+
+  # Real certificates from Pebble, Let's Encrypt's test server, over both
+  # TLS-ALPN-01 and HTTP-01. challtestsrv answers every name with
+  # 127.0.0.1, so Pebble validates against the test's own listeners.
+  acme:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: moonrepo/setup-rust@v1
+        with:
+          channel: stable
+
+      - name: Resolve the sibling crates from git
+        run: |
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<'EOF'
+          [patch.crates-io]
+          toxi-config = { git = "https://github.com/toxi-rs/toxi-config.git", branch = "main" }
+          EOF
+
+      - name: Certificates for the TLS tests
+        run: bash tests/certs/make-certs.sh
+
+      - name: Start Pebble
+        run: |
+          docker run -d --name challtestsrv --network host ghcr.io/letsencrypt/pebble-challtestsrv \
+            -defaultIPv6 "" -defaultIPv4 127.0.0.1 -dnsserver 127.0.0.1:8053 \
+            -http01 "" -https01 "" -tlsalpn01 "" -doh "" -management 127.0.0.1:8055
+          docker run -d --name pebble --network host \
+            -e PEBBLE_VA_NOSLEEP=1 -e PEBBLE_WFE_NONCEREJECT=0 \
+            ghcr.io/letsencrypt/pebble -config /test/config/pebble-config.json -dnsserver 127.0.0.1:8053
+          sleep 3
+          docker cp pebble:/test/certs/pebble.minica.pem "$RUNNER_TEMP/pebble.minica.pem"
+
+      - name: Issue certificates against Pebble
+        env:
+          TOXI_PEBBLE_DIRECTORY: https://localhost:14000/dir
+          TOXI_PEBBLE_ROOTS: https://localhost:15000/roots/0
+        run: TOXI_PEBBLE_CA="$RUNNER_TEMP/pebble.minica.pem" cargo test --features acme --test acme

@@ -26,6 +26,8 @@ const MAX_BODY: usize = 10 * 1024 * 1024;
 pub struct Http3Server<S> {
     service: S,
     max_body: usize,
+    #[cfg(feature = "webtransport")]
+    pub(crate) webtransport: crate::server::webtransport::Routes,
 }
 
 impl<S> Http3Server<S>
@@ -38,7 +40,12 @@ where
     S::Future: Send + 'static,
 {
     pub fn new(service: S) -> Self {
-        Self { service, max_body: MAX_BODY }
+        Self {
+            service,
+            max_body: MAX_BODY,
+            #[cfg(feature = "webtransport")]
+            webtransport: Default::default(),
+        }
     }
 
     /// Refuse request bodies larger than this.
@@ -82,6 +89,8 @@ where
         while let Some(incoming) = endpoint.accept().await {
             let service = self.service.clone();
             let max_body = self.max_body;
+            #[cfg(feature = "webtransport")]
+            let routes = self.webtransport.clone();
             tokio::spawn(async move {
                 let conn = match incoming.await {
                     Ok(c) => c,
@@ -90,6 +99,15 @@ where
                         return;
                     }
                 };
+                #[cfg(feature = "webtransport")]
+                if !routes.is_empty() {
+                    let peer = peer_of(&conn);
+                    let served = crate::server::webtransport::serve_connection(conn, service, max_body, peer, routes);
+                    if let Err(e) = served.await {
+                        log::debug!("h3 connection ended: {e}");
+                    }
+                    return;
+                }
                 if let Err(e) = Self::handle_connection(conn, service, max_body).await {
                     log::debug!("h3 connection ended: {e}");
                 }
@@ -100,11 +118,7 @@ where
     }
 
     async fn handle_connection(quic_conn: quinn::Connection, service: S, max_body: usize) -> Result<()> {
-        // rustls hands quinn the verified chain, if there was one
-        let peer = quic_conn
-            .peer_identity()
-            .and_then(|any| any.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok())
-            .map(|chain| crate::tls::PeerIdentity::new(*chain));
+        let peer = peer_of(&quic_conn);
 
         let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(quic_conn))
             .await
@@ -141,7 +155,7 @@ where
         Ok(())
     }
 
-    async fn handle_request(
+    pub(crate) async fn handle_request(
         h3_request: Request<()>,
         mut stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
         mut service: S,
@@ -207,6 +221,13 @@ where
 
         stream.finish().await.map_err(wrap)
     }
+}
+
+/// rustls hands quinn the verified chain, if there was one
+fn peer_of(conn: &quinn::Connection) -> Option<crate::tls::PeerIdentity> {
+    conn.peer_identity()
+        .and_then(|any| any.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok())
+        .map(|chain| crate::tls::PeerIdentity::new(*chain))
 }
 
 fn wrap<E: std::fmt::Display>(e: E) -> crate::error::Error {

@@ -216,6 +216,14 @@ Limits of HTTP/3 today:
 - No graceful shutdown and no connection limit.
 - Request and response bodies are buffered in memory, so streamed responses
   are sent only once complete.
-- No 0-RTT or datagrams.
+- No 0-RTT. Datagrams are available to WebTransport sessions only.
+
+With the `webtransport` feature, `Http3Server::webtransport(path, handler)`
+accepts WebTransport sessions: streams both ways and datagrams. See
+[webtransport.md](webtransport.md).
+
+With the `acme` feature, `AutoTls::rustls_config(&[b"h3"])` gives the HTTP/3
+listener the same automatic certificate as the TCP one. See
+[acme.md](acme.md#http3-with-the-same-certificate).
 
 `Server::listen_h3` is deprecated; use the two listeners shown above.

@@ -17,6 +17,8 @@ modules. Everything else is opt-in.
 | `serverless` | no | Vercel Functions runtime |
 | `idle-exit` | no | `Server::exit_when_idle` |
 | `http3` | no | HTTP/3 over QUIC |
+| `webtransport` | no | WebTransport sessions on HTTP/3 (turns on `http3`) |
+| `acme` | no | Automatic HTTPS from Let's Encrypt or any ACME directory |
 
 ```toml
 toxi-core = { version = "4", features = ["ws", "multipart", "client"] }
@@ -87,6 +89,20 @@ dependencies, so it is not part of the facade's `full` feature.
 Current limits: one UDP socket per listener, no graceful shutdown, no
 connection cap, and request and response bodies are buffered rather than
 streamed. See [server.md](server.md#http3) for how to run it.
+
+## webtransport
+
+WebTransport sessions on the HTTP/3 server: streams in both directions and
+datagrams, using `h3-webtransport`. Turns on `http3`. See
+[webtransport.md](webtransport.md).
+
+## acme
+
+`SecureServer::auto_tls` gets a certificate from Let's Encrypt (or any ACME
+directory), caches it on disk and renews it in the background. It uses
+`instant-acme` for the protocol and `rcgen` for keys, both on the same
+crypto provider as the rest of TLS, so it works with `tls-ring` and
+`tls-aws-lc`. See [acme.md](acme.md).
 
 ## tls-ring and tls-aws-lc
 
