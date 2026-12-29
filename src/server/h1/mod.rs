@@ -24,7 +24,6 @@ mod parse;
 use bytes::BytesMut;
 use http::{HeaderMap, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tower_service::Service;
 
 use crate::error::Error;
@@ -75,8 +74,8 @@ pub(crate) enum Outcome {
 }
 
 /// Serve one connection until the peer goes away or asks us to close.
-pub(crate) async fn serve<S>(
-    socket: &mut TcpStream,
+pub(crate) async fn serve<S, T>(
+    socket: &mut T,
     service: &mut S,
     max_body: usize,
     body_idle: std::time::Duration,
@@ -87,6 +86,7 @@ pub(crate) async fn serve<S>(
 ) -> Result<Outcome, std::io::Error>
 where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error>,
+    T: AsyncRead + AsyncWrite + Unpin,
 {
     // Biggest single allocation per connection. Starting it empty is safe,
     // BytesMut grows from 64 on the first chunk_mut, but it ramps and every

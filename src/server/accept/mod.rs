@@ -9,7 +9,8 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tower_service::Service;
 
@@ -26,6 +27,33 @@ use conn::serve_connection;
 pub(crate) use signal::{shutdown_channel, shutdown_channel_or};
 pub(crate) use throttle::report_out_of_descriptors;
 pub(crate) use workers::workers;
+
+/// A bound socket the accept loop can take connections from.
+///
+/// TCP and, on unix, a unix domain socket. Everything after the accept is
+/// the same code for both.
+pub(crate) trait Listener: Send + 'static {
+    type Io: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    fn accept_io(&self) -> impl std::future::Future<Output = std::io::Result<Self::Io>> + Send;
+
+    /// Per-connection socket options, run on the connection's own task.
+    fn tune(_io: &Self::Io) {}
+}
+
+impl Listener for TcpListener {
+    type Io = TcpStream;
+
+    fn accept_io(&self) -> impl std::future::Future<Output = std::io::Result<TcpStream>> + Send {
+        async move { self.accept().await.map(|(stream, _)| stream) }
+    }
+
+    fn tune(stream: &TcpStream) {
+        // Nagle off: small JSON responses stall behind delayed ACKs otherwise, at
+        // negligible packet cost. A failure here doesn't change the common path.
+        let _ = stream.set_nodelay(true);
+    }
+}
 
 /// Everything a worker needs to serve a connection.
 pub(crate) struct Serving<S> {
@@ -132,8 +160,8 @@ pub(crate) fn default_workers() -> usize {
 /// last clone drops, `recv` returns `None` and the loop knows there is
 /// nothing left in flight. `grace` is the point at which whatever is still
 /// running is abandoned.
-pub(crate) async fn accept_loop<S>(
-    listener: TcpListener,
+pub(crate) async fn accept_loop<S, L>(
+    listener: L,
     serving: Serving<S>,
     mut shutdown: watch::Receiver<bool>,
     grace: Duration,
@@ -143,6 +171,7 @@ pub(crate) async fn accept_loop<S>(
 where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
     S::Future: Send + 'static,
+    L: Listener,
 {
     let (drain, mut drained) = tokio::sync::mpsc::channel::<()>(1);
 
@@ -158,11 +187,11 @@ where
 
     loop {
         tokio::select! {
-            result = listener.accept() => {
+            result = listener.accept_io() => {
                 // Returning here would drop the worker and everything on
                 // it. EMFILE is the one that matters, and it arrives when
                 // the server is busiest.
-                let (stream, _) = match result {
+                let stream = match result {
                     Ok(accepted) => accepted,
                     Err(e) => {
                         let out_of_descriptors = matches!(
@@ -194,7 +223,7 @@ where
                 let closing = conn_rx.clone();
                 let token = drain.clone();
                 tokio::task::spawn(async move {
-                    serve_connection(stream, serving, closing).await;
+                    serve_connection::<S, L>(stream, serving, closing).await;
                     drop(permit);
                     drop(token);
                 });

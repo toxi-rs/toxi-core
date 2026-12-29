@@ -187,4 +187,26 @@ where
         self
     }
 
+
+    /// File mode for a unix domain socket, applied right after it is bound.
+    ///
+    /// Unset, the process umask decides, which with the usual 022 lets only
+    /// the owning user connect: connecting needs write permission on the
+    /// socket file. `0o660` lets the owning group in too, which is what a
+    /// reverse proxy running as another user in that group needs. Ignored
+    /// for TCP.
+    ///
+    /// ```rust,no_run
+    /// # async fn example(router: toxi_core::Router) -> toxi_core::Result<()> {
+    /// toxi_core::Server::new(router)
+    ///     .unix_socket_mode(0o660)
+    ///     .listen("unix:/run/app/app.sock")
+    ///     .await
+    /// # }
+    /// ```
+    #[cfg(unix)]
+    pub fn unix_socket_mode(mut self, mode: u32) -> Self {
+        self.unix_mode = Some(mode);
+        self
+    }
 }

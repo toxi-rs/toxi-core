@@ -54,7 +54,7 @@
 //! the timeouts and the HTTP/1.1 framing rules.
 
 use std::net::SocketAddr;
-use crate::addr::ListenAddr;
+use crate::addr::{ListenAddr, ListenTarget};
 use crate::error::{Error, Result};
 use crate::types::{ToxiRequest, ToxiResponse};
 use crate::router::CorsConfig;
@@ -123,19 +123,22 @@ pub(crate) mod held;
 mod idle;
 pub mod limits;
 mod settings;
+#[cfg(unix)]
+mod unix;
 #[cfg(feature = "http3")]
 mod h3_pair;
 
 pub use adapter::BodyAdapter;
 use accept::Serving;
 
+/// An HTTP server.
 ///
-/// Binds a TCP listener, adapts incoming hyper requests via [`BodyAdapter`],
+/// Binds a TCP listener (or, on unix, a unix domain socket), adapts incoming hyper requests via [`BodyAdapter`],
 /// and serves them over HTTP/1.1 or HTTP/2. Supports optional CORS configuration
 /// and graceful shutdown.
 pub struct Server<S> {
     service: S,
-    addr: Option<Result<SocketAddr>>,
+    addr: Option<Result<ListenTarget>>,
     cors_config: Option<CorsConfig>,
     http_version: HttpVersion,
     max_body_size: usize,
@@ -148,6 +151,8 @@ pub struct Server<S> {
     reuse_port: bool,
     shutdown_grace: std::time::Duration,
     drain_delay: std::time::Duration,
+    #[cfg(unix)]
+    unix_mode: Option<u32>,
     #[cfg(feature = "idle-exit")]
     idle_exit: Option<std::time::Duration>,
 }
@@ -178,6 +183,8 @@ where
             reuse_port: true,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             drain_delay: std::time::Duration::ZERO,
+            #[cfg(unix)]
+            unix_mode: None,
             #[cfg(feature = "idle-exit")]
             idle_exit: None,
         }
@@ -185,7 +192,8 @@ where
 
     /// Choose the address to listen on, and keep building.
     ///
-    /// Takes a port, a string, a tuple or a `SocketAddr` - see [`ListenAddr`].
+    /// Takes a port, a string, a tuple, a `SocketAddr` or, on unix, a
+    /// `"unix:/path"` socket - see [`ListenAddr`].
     /// An address that cannot be read is reported by [`run`](Self::run) rather
     /// than here, so the builder chain stays unbroken.
     ///
@@ -195,7 +203,7 @@ where
     /// # }
     /// ```
     pub fn bind(mut self, addr: impl ListenAddr) -> Self {
-        self.addr = Some(addr.listen_addr());
+        self.addr = Some(addr.listen_target());
         self
     }
 
@@ -214,23 +222,28 @@ where
     pub async fn run(mut self) -> Result<()> {
         let addr = match self.addr.take() {
             Some(chosen) => chosen?,
-            None => configured_addr()?,
+            None => ListenTarget::Tcp(configured_addr()?),
         };
         self.serve_on(addr).await
     }
 
-    /// Bind a TCP listener to the given address and serve requests.
+    /// Bind the given address and serve requests.
     ///
     /// Handles SIGTERM/SIGINT for graceful shutdown: stops accepting new
     /// connections and waits for in-flight requests to complete.
+    ///
+    /// On unix, `"unix:/run/app.sock"` or a `Path` serves a unix domain
+    /// socket through the same connection handling as TCP. See
+    /// `docs/server.md` for how an existing socket file and its
+    /// permissions are handled.
     pub async fn listen(mut self, addr: impl ListenAddr) -> Result<()> {
-        let addr = addr.listen_addr()?;
+        let addr = addr.listen_target()?;
         self.addr = None;
         self.serve_on(addr).await
     }
 
-    /// Bind a TCP listener to a resolved address and serve requests.
-    async fn serve_on(self, addr: SocketAddr) -> Result<()> {
+    /// Bind a resolved address and serve requests.
+    async fn serve_on(self, addr: ListenTarget) -> Result<()> {
         #[cfg(feature = "idle-exit")]
         if let Some(after) = self.idle_exit {
             let (server, idle) = self.watch_idle(after);
@@ -239,13 +252,16 @@ where
         self.serve_until(addr, None).await
     }
 
-    async fn serve_until(self, addr: SocketAddr, stop: Option<bound::Stop>) -> Result<()> {
-        let version_str = match self.http_version {
-            HttpVersion::Http1 => "HTTP/1.1",
-            HttpVersion::Http2 => "HTTP/2",
-            HttpVersion::Auto => "HTTP/1.1 + HTTP/2",
-        };
+    async fn serve_until(self, target: ListenTarget, stop: Option<bound::Stop>) -> Result<()> {
+        match target {
+            ListenTarget::Tcp(addr) => self.serve_tcp(addr, stop).await,
+            #[cfg(unix)]
+            ListenTarget::Unix(path) => self.serve_unix(path, stop).await,
+        }
+    }
 
+    async fn serve_tcp(self, addr: SocketAddr, stop: Option<bound::Stop>) -> Result<()> {
+        let version_str = self.version_str();
         let count = self.workers.unwrap_or_else(accept::default_workers).max(1);
         let reuse_port = self.reuse_port && accept::reuseport_supported();
         let grace = self.shutdown_grace;
@@ -261,6 +277,35 @@ where
             );
         }
 
+        let cap = self.connection_cap(count);
+        let shutdown = accept::shutdown_channel_or(stop);
+        let serving = self.into_serving(cap);
+
+        if count > 1 {
+            log::info!("Listening on http://{addr} ({version_str}, {count} workers)");
+            return accept::workers(addr, serving, count, shutdown, grace, drain_delay, reuse_port)
+                .await;
+        }
+
+        log::info!("Listening on http://{addr} ({version_str})");
+        // One worker gets SO_REUSEPORT too. Without it a single-core host,
+        // which is where available_parallelism lands on one vCPU, cannot
+        // rebind while the process it replaces is still letting go.
+        let listener = accept::bind(addr, reuse_port)?;
+        accept::accept_loop(listener, serving, shutdown, grace, drain_delay, true).await
+    }
+
+    fn version_str(&self) -> &'static str {
+        match self.http_version {
+            HttpVersion::Http1 => "HTTP/1.1",
+            HttpVersion::Http2 => "HTTP/2",
+            HttpVersion::Auto => "HTTP/1.1 + HTTP/2",
+        }
+    }
+
+    /// The process-wide connection cap, raising the descriptor limit first
+    /// when asked to.
+    fn connection_cap(&self, count: usize) -> usize {
         // Before the cap is derived, because the cap is derived from it.
         let descriptors = if self.raise_file_limit {
             limits::raise()
@@ -278,9 +323,11 @@ where
             descriptors.soft,
             descriptors.hard
         );
+        cap
+    }
 
-        let shutdown = accept::shutdown_channel_or(stop);
-        let serving = Serving {
+    fn into_serving(self, cap: usize) -> Serving<S> {
+        Serving {
             service: self.service,
             resolved_cors: self
                 .cors_config
@@ -293,22 +340,8 @@ where
             write_idle: self.write_idle,
             head_timeout: self.head_timeout,
             permits: Some(std::sync::Arc::new(tokio::sync::Semaphore::new(cap))),
-        };
-
-        if count > 1 {
-            log::info!("Listening on http://{addr} ({version_str}, {count} workers)");
-            return accept::workers(addr, serving, count, shutdown, grace, drain_delay, reuse_port)
-                .await;
         }
-
-        log::info!("Listening on http://{addr} ({version_str})");
-        // One worker gets SO_REUSEPORT too. Without it a single-core host,
-        // which is where available_parallelism lands on one vCPU, cannot
-        // rebind while the process it replaces is still letting go.
-        let listener = accept::bind(addr, reuse_port)?;
-        accept::accept_loop(listener, serving, shutdown, grace, drain_delay, true).await
     }
-
 }
 
 /// The address `toxi.toml` and the environment agree on.

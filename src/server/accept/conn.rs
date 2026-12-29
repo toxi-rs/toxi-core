@@ -6,11 +6,10 @@ use std::time::Duration;
 use hyper::server::conn::{http1, http2};
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
-use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tower_service::Service;
 
-use super::Serving;
+use super::{Listener, Serving};
 use crate::error::Error;
 use crate::server::{BodyAdapter, HttpVersion, TokioExecutor};
 use crate::types::{ToxiRequest, ToxiResponse};
@@ -20,17 +19,16 @@ use crate::types::{ToxiRequest, ToxiResponse};
 /// The hyper calls below are boxed. Both are cold, an HTTP/1.1 connection
 /// never reaches them, and inlining them put hyper's whole connection state
 /// into the size of every spawned task.
-pub(super) async fn serve_connection<S>(
-    stream: TcpStream,
+pub(super) async fn serve_connection<S, L>(
+    stream: L::Io,
     serving: Serving<S>,
     shutdown: watch::Receiver<bool>,
 ) where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
     S::Future: Send + 'static,
+    L: Listener,
 {
-    // Nagle off: small JSON responses stall behind delayed ACKs otherwise, at
-    // negligible packet cost. A failure here doesn't change the common path.
-    let _ = stream.set_nodelay(true);
+    L::tune(&stream);
 
     // Toxi's own HTTP/1.1 path. A connection that opens with the HTTP/2
     // preface is handed back to hyper below, so this never costs a protocol.

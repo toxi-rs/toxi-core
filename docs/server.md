@@ -60,6 +60,51 @@ connections from other machines.
 `run()` without `bind` reads the address from `toxi.toml` and environment
 variables (including `PORT`), and falls back to `127.0.0.1:3000`.
 
+## Unix domain sockets
+
+On unix, `listen("unix:/run/app/app.sock")`, or a `Path` or `PathBuf`,
+serves on a unix domain socket. It goes through the same connection
+handling as TCP: the connection cap, the head, body and write timeouts,
+graceful shutdown with the drain delay, and HTTP/1.1, HTTP/2 or both as
+`with_http_version` says. HTTP/2 here is cleartext with prior knowledge,
+since there is no TLS on this path.
+
+```rust,no_run
+# async fn example(router: toxi_core::Router) -> toxi_core::Result<()> {
+toxi_core::Server::new(router)
+    .unix_socket_mode(0o660)
+    .listen("unix:/run/app/app.sock")
+    .await
+# }
+```
+
+When the socket file is already there:
+
+- If nothing is listening on it, it was left by a process that is gone.
+  It is removed and the server binds in its place.
+- If a server is listening on it, `listen` returns an error and leaves it
+  alone.
+- If the path is not a socket at all, `listen` returns an error and the
+  file is not touched.
+
+The socket file is removed when the listener closes at shutdown, unless
+another process has bound a new socket at the same path by then.
+
+Permissions: unset, the process umask decides. With the usual umask of 022
+only the owning user can connect, because connecting needs write
+permission on the file. `unix_socket_mode(0o660)` sets the mode right after
+the bind, which lets a proxy in the same group connect. To keep anyone
+from connecting before the mode is applied, put the socket in a directory
+only the intended users can enter.
+
+A unix socket is served by one accept loop on the runtime that called
+`listen`. `workers` and `reuse_port` do not apply to it.
+
+A unix connection has no IP address. Toxi does not attach a peer address to
+requests on any listener, so nothing in Toxi expects one. When a proxy sits
+in front, the client address is in the header it sets, such as
+`X-Forwarded-For`, and that is what to key logging or rate limiting on.
+
 ## Workers
 
 Each worker is a thread with its own accept loop and runtime. A connection

@@ -143,7 +143,8 @@ Server::new(Router::new())
 
 By default the server runs one accept loop per core, caps connections based
 on the process file descriptor limit, and shuts down gracefully on Ctrl-C or
-SIGTERM (finishing in-flight requests, up to 30 seconds). See
+SIGTERM (finishing in-flight requests, up to 30 seconds). On unix,
+`listen("unix:/run/app.sock")` serves a unix domain socket the same way. See
 [docs/server.md](https://github.com/toxi-rs/toxi-core/blob/main/docs/server.md) for every setting.
 
 ## Feature flags

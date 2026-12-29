@@ -28,6 +28,7 @@ which remains the full documentation hub.
 - `tls::ClientTls`, shared by the HTTP and gRPC clients, and `tls::default_provider`.
 - `tls-ring` (default) and `tls-aws-lc` features to choose the crypto provider.
 - `Http3Server::with_body_limit`.
+- Unix domain sockets: on unix, `Server::listen("unix:/path")` or a `Path` serves on a socket file with the same connection cap, timeouts, graceful shutdown and HTTP versions as TCP. A socket file left by a process that is gone is replaced, a live one is refused, and the file is removed at shutdown. `Server::unix_socket_mode` sets its permissions. `ListenAddr::listen_target` and `ListenTarget` say which kind of address was given. See `docs/server.md`.
 - `Response` (`ToxiResponse`) implements `Debug`, showing the status, version, headers and the body's kind and length, never the body bytes.
 
 ### Changed

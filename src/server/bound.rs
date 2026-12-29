@@ -33,6 +33,8 @@ impl<S> Server<S> {
             reuse_port: self.reuse_port,
             shutdown_grace: self.shutdown_grace,
             drain_delay: self.drain_delay,
+            #[cfg(unix)]
+            unix_mode: self.unix_mode,
             #[cfg(feature = "idle-exit")]
             idle_exit: self.idle_exit,
         }

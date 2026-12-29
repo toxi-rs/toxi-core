@@ -23,7 +23,8 @@
 //! ```
 //!
 //! [`Server::listen`] takes anything that reads like an address, so `8080`,
-//! `"0.0.0.0:8080"`, `"localhost:3000"` and a `SocketAddr` all work. See
+//! `"0.0.0.0:8080"`, `"localhost:3000"` and a `SocketAddr` all work, and on
+//! unix `"unix:/run/app.sock"` serves a unix domain socket. See
 //! [`ListenAddr`]. [`Server::run`] takes the address from `toxi.toml` and the
 //! environment instead.
 //!
@@ -194,7 +195,7 @@ pub use error::{AnyError, AnyResult, Error, Result};
 
 /// Common request extractors.
 pub use extract::{FromRequest, Json, Path, Query, State, Form, Cookies, RawBody, Trace, WebSocketUpgrade, PathParams};
-pub use addr::ListenAddr;
+pub use addr::{ListenAddr, ListenTarget};
 pub use json::Value;
 pub use params::{ParamValue, Params};
 
