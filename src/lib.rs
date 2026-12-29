@@ -118,7 +118,6 @@ pub mod params;
 /// Extension trait for `Request` with body-reading helpers.
 pub mod request;
 
-/// Tower and tower-http layers around a Router or a Server.
 pub mod service;
 
 /// Response constructors and helpers.
@@ -133,6 +132,7 @@ pub mod response;
 /// The [`Router`] maps HTTP methods + path patterns to handler endpoints.
 /// Supports `:param` segments, `*` wildcards, Tower middleware layers,
 /// and CORS preflight handling.
+#[allow(rustdoc::redundant_explicit_links)]
 pub mod router;
 
 /// HTTP/1.1 and HTTP/2 server loop and body adapter.

@@ -105,7 +105,7 @@ impl<S: HttpService> Server<S> {
     ///
     /// Unset, the cap is derived from the process descriptor limit, which
     /// the server raises toward its hard limit at startup. See
-    /// [`limits::default_total_connections`].
+    /// [`limits::default_total_connections`](crate::server::limits::default_total_connections).
     pub fn max_connections(mut self, total: usize) -> Self {
         self.max_connections = Some(total.max(1));
         self
