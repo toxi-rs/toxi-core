@@ -155,8 +155,8 @@ a long time.
 ## HTTP versions
 
 `HttpVersion::Http1` is the default. It serves HTTP/1.1, WebSocket
-upgrades included. A client that opens with the HTTP/2 preface gets an
-HTTP/1.1 error and no HTTP/2 connection.
+upgrades included. A client that opens with the HTTP/2 preface is not
+served on it: the connection is closed.
 
 Cleartext HTTP/2 (h2c with prior knowledge) needs `Http2` or `Auto`.
 `Http2` serves HTTP/2 only, for use behind a proxy that handles TLS. `Auto`
