@@ -33,7 +33,7 @@ jobs:
       # Without these the TLS tests skip themselves and the run looks green
       # while testing none of it.
       - name: Certificates for the TLS tests
-        run: bash battletest/make-certs.sh
+        run: bash tests/certs/make-certs.sh
 
       - name: Check, default features
         run: cargo check --all-targets

@@ -1,5 +1,7 @@
 /target
 /.cargo
-/battletest/certs
-/battletest/out
-/battletest/.restore
+/battletest
+/tests/battletest
+/tests/battletest.rs
+/examples/battletest_server.rs
+/tests/certs/*.pem

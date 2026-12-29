@@ -11,11 +11,9 @@
 # only needed to run them.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
-mkdir -p certs
-cd certs
 
 openssl req -x509 -newkey rsa:2048 -keyout ca-key.pem -out ca.pem \
-  -days 3650 -nodes -subj "/CN=battletest-ca" 2>/dev/null
+  -days 3650 -nodes -subj "/CN=toxi-test-ca" 2>/dev/null
 
 openssl req -newkey rsa:2048 -keyout key.pem -out leaf.csr \
   -nodes -subj "/CN=localhost" 2>/dev/null
@@ -28,7 +26,7 @@ openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
 # A client certificate off the same CA, for the mTLS tests. clientAuth
 # rather than serverAuth: rustls checks the EKU on the side it is for.
 openssl req -newkey rsa:2048 -keyout client-key.pem -out client.csr \
-  -nodes -subj "/CN=battletest-client" 2>/dev/null
+  -nodes -subj "/CN=toxi-test-client" 2>/dev/null
 
 printf 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n' > client-ext.cnf
 
@@ -38,10 +36,10 @@ openssl x509 -req -in client.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
 # A second CA and a leaf under it, to stand for a certificate the
 # listener's trust root never signed.
 openssl req -x509 -newkey rsa:2048 -keyout other-ca-key.pem -out other-ca.pem \
-  -days 3650 -nodes -subj "/CN=battletest-other-ca" 2>/dev/null
+  -days 3650 -nodes -subj "/CN=toxi-test-other-ca" 2>/dev/null
 
 openssl req -newkey rsa:2048 -keyout stranger-key.pem -out stranger.csr \
-  -nodes -subj "/CN=battletest-stranger" 2>/dev/null
+  -nodes -subj "/CN=toxi-test-stranger" 2>/dev/null
 
 openssl x509 -req -in stranger.csr -CA other-ca.pem -CAkey other-ca-key.pem \
   -CAcreateserial -out stranger.pem -days 3650 -extfile client-ext.cnf 2>/dev/null

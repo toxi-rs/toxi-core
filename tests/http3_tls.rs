@@ -11,14 +11,14 @@
 use std::path::PathBuf;
 
 fn certs_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("battletest/certs")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/certs")
 }
 
 #[test]
 fn the_listener_configures_tls_whichever_provider_is_compiled_in() {
     let dir = certs_dir();
     if !dir.join("cert.pem").exists() {
-        eprintln!("skipping: run battletest/make-certs.sh");
+        eprintln!("skipping: run tests/certs/make-certs.sh");
         return;
     }
     let cert = std::fs::read_to_string(dir.join("cert.pem")).expect("cert");
@@ -36,7 +36,7 @@ fn the_listener_configures_tls_whichever_provider_is_compiled_in() {
 async fn a_bind_failure_on_the_tcp_half_is_returned() {
     let dir = certs_dir();
     if !dir.join("cert.pem").exists() {
-        eprintln!("skipping: run battletest/make-certs.sh");
+        eprintln!("skipping: run tests/certs/make-certs.sh");
         return;
     }
     let cert = std::fs::read_to_string(dir.join("cert.pem")).expect("cert");
@@ -75,7 +75,7 @@ async fn the_tcp_half_serves_tls_not_cleartext() {
 
     let dir = certs_dir();
     if !dir.join("cert.pem").exists() {
-        eprintln!("skipping: run battletest/make-certs.sh");
+        eprintln!("skipping: run tests/certs/make-certs.sh");
         return;
     }
     let cert = std::fs::read_to_string(dir.join("cert.pem")).expect("cert");

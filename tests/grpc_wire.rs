@@ -2,7 +2,7 @@
 //! three streaming shapes, server reflection, and the trace id that goes
 //! with them.
 //!
-//! The TLS half needs `battletest/make-certs.sh` to have been run; it skips
+//! The TLS half needs `tests/certs/make-certs.sh` to have been run; it skips
 //! itself when the certificate is not there.
 #![cfg(feature = "grpc")]
 
@@ -137,7 +137,7 @@ async fn serve_cleartext() -> u16 {
 }
 
 fn certs_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("battletest/certs")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs")
 }
 
 fn have_certs() -> bool {
@@ -183,7 +183,7 @@ fn tls_client(port: u16) -> GrpcClient {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_unary_call_goes_over_tls() {
     if !have_certs() {
-        eprintln!("skipped: run battletest/make-certs.sh");
+        eprintln!("skipped: run tests/certs/make-certs.sh");
         return;
     }
     let port = serve_tls().await;
@@ -209,7 +209,7 @@ async fn cleartext_is_refused_when_the_client_speaks_tls() {
     let port = serve_cleartext().await;
     let ca = certs_dir().join("ca.pem");
     if !have_certs() {
-        eprintln!("skipped: run battletest/make-certs.sh");
+        eprintln!("skipped: run tests/certs/make-certs.sh");
         return;
     }
     let client = GrpcClient::new(format!("https://127.0.0.1:{port}"))
@@ -306,7 +306,7 @@ async fn a_bidi_call_answers_each_message_without_waiting_for_the_last() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn streaming_works_over_tls_too() {
     if !have_certs() {
-        eprintln!("skipped: run battletest/make-certs.sh");
+        eprintln!("skipped: run tests/certs/make-certs.sh");
         return;
     }
     let port = serve_tls().await;

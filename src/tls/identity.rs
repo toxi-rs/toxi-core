@@ -158,7 +158,7 @@ mod tests {
 
     fn leaf() -> Option<Vec<u8>> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("battletest/certs/cert.pem");
+            .join("tests/certs/cert.pem");
         let pem = std::fs::read(path).ok()?;
         let mut reader = pem.as_slice();
         let first = rustls_pemfile::certs(&mut reader).next()?;
@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn the_subject_cn_comes_out_of_a_real_certificate() {
         let Some(der) = leaf() else {
-            eprintln!("skipping: run battletest/make-certs.sh");
+            eprintln!("skipping: run tests/certs/make-certs.sh");
             return;
         };
         assert_eq!(subject_common_name(&der).as_deref(), Some("localhost"));
@@ -176,10 +176,10 @@ mod tests {
 
     #[test]
     fn the_issuer_cn_is_not_mistaken_for_the_subject() {
-        // The leaf is signed by battletest-ca, whose CN sits in the
+        // The leaf is signed by toxi-test-ca, whose CN sits in the
         // issuer field a few elements before the subject.
         let Some(der) = leaf() else { return };
-        assert_ne!(subject_common_name(&der).as_deref(), Some("battletest-ca"));
+        assert_ne!(subject_common_name(&der).as_deref(), Some("toxi-test-ca"));
     }
 
     #[test]
