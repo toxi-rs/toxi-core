@@ -9,6 +9,8 @@ use tower_service::Service;
 
 use crate::error::{Error, Result};
 use crate::types::{ToxiRequest, ToxiResponse};
+#[cfg(feature = "openapi")]
+use super::describe::{Input, Output};
 
 /// Trait for type-erased handlers stored in the router
 pub trait Endpoint: Send + Sync + 'static {
@@ -69,6 +71,15 @@ impl Endpoint for EndpointService {
 /// [`AnyError`](crate::error::AnyError) and skip even that.
 pub trait IntoHandlerResult {
     fn into_handler_result(self) -> Result<ToxiResponse>;
+
+    #[cfg(feature = "openapi")]
+    #[doc(hidden)]
+    fn output() -> Output
+    where
+        Self: Sized,
+    {
+        Output::Response
+    }
 }
 
 impl IntoHandlerResult for ToxiResponse {
@@ -85,9 +96,54 @@ impl<E: Into<Error>> IntoHandlerResult for std::result::Result<ToxiResponse, E> 
     }
 }
 
+/// A handler can return `Json(value)`: a 200 with the value as JSON.
+impl<T: serde::Serialize> IntoHandlerResult for crate::extract::Json<T> {
+    #[inline]
+    fn into_handler_result(self) -> Result<ToxiResponse> {
+        Ok(ToxiResponse::json(self.0))
+    }
+
+    #[cfg(feature = "openapi")]
+    fn output() -> Output {
+        Output::Json
+    }
+}
+
+impl<T: serde::Serialize, E: Into<Error>> IntoHandlerResult
+    for std::result::Result<crate::extract::Json<T>, E>
+{
+    #[inline]
+    fn into_handler_result(self) -> Result<ToxiResponse> {
+        self.map(|json| ToxiResponse::json(json.0)).map_err(Into::into)
+    }
+
+    #[cfg(feature = "openapi")]
+    fn output() -> Output {
+        Output::Json
+    }
+}
+
 /// Trait for async functions that can be used as handlers
 pub trait Handler<Args>: Clone + Send + Sync + 'static {
     fn call(&self, req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>>;
+
+    #[cfg(feature = "openapi")]
+    #[doc(hidden)]
+    fn inputs() -> Vec<Input>
+    where
+        Self: Sized,
+    {
+        Vec::new()
+    }
+
+    #[cfg(feature = "openapi")]
+    #[doc(hidden)]
+    fn output() -> Output
+    where
+        Self: Sized,
+    {
+        Output::Response
+    }
 }
 
 // Wrapper to convert Handler<Args> into Endpoint
@@ -126,6 +182,11 @@ where
         let fut = self();
         Box::pin(async move { fut.await.into_handler_result() })
     }
+
+    #[cfg(feature = "openapi")]
+    fn output() -> Output {
+        R::output()
+    }
 }
 
 // Handler for Fn(ToxiRequest) -> Fut (raw request)
@@ -138,6 +199,16 @@ where
     fn call(&self, req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>> {
         let fut = self(req);
         Box::pin(async move { fut.await.into_handler_result() })
+    }
+
+    #[cfg(feature = "openapi")]
+    fn inputs() -> Vec<Input> {
+        vec![Input::Request]
+    }
+
+    #[cfg(feature = "openapi")]
+    fn output() -> Output {
+        R::output()
     }
 }
 
@@ -184,6 +255,16 @@ macro_rules! impl_handler_for_fn {
                     $(let $T = $T::from_request(&mut req).await?;)*
                     $crate::router::IntoHandlerResult::into_handler_result(handler($($T,)*).await)
                 })
+            }
+
+            #[cfg(feature = "openapi")]
+            fn inputs() -> Vec<Input> {
+                vec![$(<$T as $crate::extract::FromRequest>::input(),)*]
+            }
+
+            #[cfg(feature = "openapi")]
+            fn output() -> Output {
+                <R as $crate::router::IntoHandlerResult>::output()
             }
         }
     };

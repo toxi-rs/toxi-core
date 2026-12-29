@@ -58,5 +58,10 @@ impl FromRequest for Cookies {
 
         Ok(Cookies { cookies: std::collections::HashMap::new() })
     }
+
+    #[cfg(feature = "openapi")]
+    fn input() -> crate::router::describe::Input {
+        crate::router::describe::Input::None
+    }
 }
 

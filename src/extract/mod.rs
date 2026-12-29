@@ -55,6 +55,8 @@
 use crate::error::{Error, Result};
 use crate::types::ToxiRequest;
 use serde::de::DeserializeOwned;
+#[cfg(feature = "openapi")]
+use crate::router::describe::Input;
 
 mod cookies;
 mod websocket;
@@ -147,6 +149,12 @@ pub struct Json<T>(pub T);
 pub trait FromRequest: Sized {
     /// Perform the extraction from the request.
     fn from_request(req: &mut ToxiRequest) -> impl std::future::Future<Output = Result<Self>> + Send;
+
+    #[cfg(feature = "openapi")]
+    #[doc(hidden)]
+    fn input() -> Input {
+        Input::Other
+    }
 }
 
 impl<T: DeserializeOwned + Send> FromRequest for Path<T> {
@@ -164,6 +172,11 @@ impl<T: DeserializeOwned + Send> FromRequest for Path<T> {
                     .map_err(|e| Error::BadRequest(format!("Invalid path parameters: {}", e)))
             })
     }
+
+    #[cfg(feature = "openapi")]
+    fn input() -> Input {
+        Input::Path
+    }
 }
 
 impl<T: DeserializeOwned + Send> FromRequest for Query<T> {
@@ -172,6 +185,11 @@ impl<T: DeserializeOwned + Send> FromRequest for Query<T> {
         serde_urlencoded::from_str(query)
             .map(Query)
             .map_err(|e| Error::BadRequest(format!("Invalid query parameters: {}", e)))
+    }
+
+    #[cfg(feature = "openapi")]
+    fn input() -> Input {
+        Input::Query
     }
 }
 
@@ -278,6 +296,11 @@ impl<T: DeserializeOwned + Send> FromRequest for Json<T> {
             .map(Json)
             .map_err(|e| Error::BadRequest(format!("Invalid JSON: {}", e)))
     }
+
+    #[cfg(feature = "openapi")]
+    fn input() -> Input {
+        Input::Json
+    }
 }
 
 /// Storage for path parameters extracted during routing.
@@ -335,6 +358,11 @@ impl<T: Clone + Send + Sync + 'static> FromRequest for State<T> {
             std::any::type_name::<T>()
         )))
     }
+
+    #[cfg(feature = "openapi")]
+    fn input() -> Input {
+        Input::None
+    }
 }
 
 /// Extract form data from the request body
@@ -381,6 +409,11 @@ impl<T: DeserializeOwned + Send> FromRequest for Form<T> {
             .map(Form)
             .map_err(|e| Error::BadRequest(format!("Invalid form data: {}", e)))
     }
+
+    #[cfg(feature = "openapi")]
+    fn input() -> Input {
+        Input::Form
+    }
 }
 
 /// Extract raw request body as string
@@ -406,12 +439,22 @@ impl FromRequest for RawBody<String> {
         
         Ok(RawBody(body_str))
     }
+
+    #[cfg(feature = "openapi")]
+    fn input() -> Input {
+        Input::Text
+    }
 }
 
 /// Extract raw request body as `Vec<u8>`
 impl FromRequest for RawBody<bytes::Bytes> {
     async fn from_request(req: &mut ToxiRequest) -> Result<Self> {
         Ok(RawBody(read_body(req).await?))
+    }
+
+    #[cfg(feature = "openapi")]
+    fn input() -> Input {
+        Input::Bytes
     }
 }
 
@@ -421,6 +464,11 @@ impl FromRequest for RawBody<Vec<u8>> {
         let bytes = read_body(req).await?;
 
         Ok(RawBody(bytes.to_vec()))
+    }
+
+    #[cfg(feature = "openapi")]
+    fn input() -> Input {
+        Input::Bytes
     }
 }
 
@@ -447,6 +495,11 @@ pub struct Trace(pub crate::trace::TraceContext);
 impl FromRequest for Trace {
     async fn from_request(req: &mut ToxiRequest) -> Result<Self> {
         Ok(Trace(crate::trace::TraceContext::from_headers(req.headers())))
+    }
+
+    #[cfg(feature = "openapi")]
+    fn input() -> Input {
+        Input::None
     }
 }
 

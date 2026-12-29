@@ -96,5 +96,10 @@ impl FromRequest for WebSocketUpgrade {
             Err(Error::BadRequest("Expected WebSocket upgrade".to_string()))
         }
     }
+
+    #[cfg(feature = "openapi")]
+    fn input() -> crate::router::describe::Input {
+        crate::router::describe::Input::WebSocket
+    }
 }
 

@@ -187,6 +187,10 @@ serverless = []
 # the next request.
 idle-exit = []
 
+# The router remembers each route's method, pattern and handler shape, so
+# toxi-openapi can write a document from it. Off, nothing is recorded.
+openapi = []
+
 [package.metadata.docs.rs]
-features = ["ws", "http3", "webtransport", "acme", "grpc", "multipart", "client", "lambda", "serverless", "idle-exit"]
+features = ["ws", "http3", "webtransport", "acme", "grpc", "multipart", "client", "lambda", "serverless", "idle-exit", "openapi"]
 targets = ["x86_64-unknown-linux-gnu"]

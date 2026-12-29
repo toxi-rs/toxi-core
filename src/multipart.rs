@@ -338,6 +338,11 @@ impl FromRequest for Multipart {
     async fn from_request(req: &mut ToxiRequest) -> Result<Self> {
         Multipart::from_body(req)
     }
+
+    #[cfg(feature = "openapi")]
+    fn input() -> crate::router::describe::Input {
+        crate::router::describe::Input::Multipart
+    }
 }
 
 /// Reduce a client-supplied filename to something that can only name a

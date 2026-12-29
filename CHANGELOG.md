@@ -8,6 +8,8 @@ which remains the full documentation hub.
 
 ### Added
 
+- A handler can return `Json(value)` or `Result<Json<T>, E>`: a 200 with the value as JSON.
+- `openapi` feature: the router keeps a list of its routes, `Router::route_info()`, with each one's method, pattern, handler type and the kind of each argument. toxi-openapi writes its document from it. Off, nothing is recorded.
 - Vercel Functions behind the `serverless` feature: `serverless::vercel::serve` runs a router as a function and tells the runtime when each request is done, so an idle instance costs nothing. The same call serves plain HTTP behind Vercel's own proxy, in a container or locally. See `docs/vercel.md`.
 - `Server::exit_when_idle` behind the `idle-exit` feature: shut down gracefully once no request has been in flight for a while, for hosts that stop a machine when its process exits and start it on the next request.
 - HTTP client behind the `client` feature: connection pooling, timeouts, `RetryPolicy` with backoff and a retry budget, and a per-host `CircuitBreaker`. `ClientResponse::into_bounded_body` applies the call's deadline to a streamed body.

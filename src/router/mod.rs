@@ -85,6 +85,8 @@ use crate::extract::PathParams;
 use crate::types::{ToxiRequest, ToxiResponse};
 
 mod cors;
+#[cfg(feature = "openapi")]
+pub mod describe;
 mod handler;
 mod tree;
 
@@ -118,6 +120,8 @@ pub struct Router {
     // own what it reads. Behind an Arc that clone is an atomic increment;
     // as a bare Vec it was a heap allocation per request.
     middleware: Arc<Vec<Middleware>>,
+    #[cfg(feature = "openapi")]
+    described: Arc<Vec<describe::RouteInfo>>,
 }
 
 impl Router {
@@ -132,7 +136,17 @@ impl Router {
             routes: Arc::new(Tree::new()),
             extensions: None,
             middleware: Arc::new(Vec::new()),
+            #[cfg(feature = "openapi")]
+            described: Arc::new(Vec::new()),
         }
+    }
+
+    /// Every route registered so far, in order, behind `openapi`.
+    ///
+    /// See [`describe`] for what is in each one.
+    #[cfg(feature = "openapi")]
+    pub fn route_info(&self) -> &[describe::RouteInfo] {
+        &self.described
     }
 
     /// Add a shared state to the router that will be available in all handlers
@@ -243,7 +257,30 @@ impl Router {
             endpoint = mw(endpoint);
         }
 
+        #[cfg(feature = "openapi")]
+        self.describe_route::<H, Args>(&method, path);
+
         Arc::make_mut(&mut self.routes).insert(method, path, endpoint);
+    }
+
+    #[cfg(feature = "openapi")]
+    fn describe_route<H, Args>(&mut self, method: &Method, path: &str)
+    where
+        H: Handler<Args>,
+        Args: Send + Sync + 'static,
+    {
+        let info = describe::RouteInfo {
+            method: method.clone(),
+            path: path.to_string(),
+            handler: std::any::TypeId::of::<H>(),
+            handler_name: std::any::type_name::<H>(),
+            inputs: H::inputs(),
+            output: H::output(),
+        };
+        let list = Arc::make_mut(&mut self.described);
+        // same method and path twice keeps the last, like the tree does
+        list.retain(|r| !(r.method == *method && r.path == path));
+        list.push(info);
     }
 
     /// Match the incoming request against the registered routes and dispatch
