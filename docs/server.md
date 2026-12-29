@@ -154,10 +154,17 @@ a long time.
 
 ## HTTP versions
 
-`HttpVersion::Http1` is the default. HTTP/2 and WebSocket upgrades still
-work with it, because the server detects them automatically. `Http2` serves
-HTTP/2 without TLS (h2c), for use behind a proxy that handles TLS. `Auto`
-detects the protocol per connection.
+`HttpVersion::Http1` is the default. It serves HTTP/1.1, WebSocket
+upgrades included. A client that opens with the HTTP/2 preface gets an
+HTTP/1.1 error and no HTTP/2 connection.
+
+Cleartext HTTP/2 (h2c with prior knowledge) needs `Http2` or `Auto`.
+`Http2` serves HTTP/2 only, for use behind a proxy that handles TLS. `Auto`
+looks at the first bytes of each connection and serves HTTP/2 or HTTP/1.1
+to match.
+
+Over TLS, `SecureServer` picks the version through ALPN instead; see
+[tls.md](tls.md).
 
 ## Request validation
 
