@@ -161,7 +161,7 @@ impl Router {
     pub fn get<H, Args>(&mut self, path: &str, handler: H)
     where
         H: Handler<Args>,
-        Args: Send + Sync + 'static,
+        Args: Send + 'static,
     {
         self.add_route(Method::GET, path, handler);
     }
@@ -170,7 +170,7 @@ impl Router {
     pub fn post<H, Args>(&mut self, path: &str, handler: H)
     where
         H: Handler<Args>,
-        Args: Send + Sync + 'static,
+        Args: Send + 'static,
     {
         self.add_route(Method::POST, path, handler);
     }
@@ -179,7 +179,7 @@ impl Router {
     pub fn put<H, Args>(&mut self, path: &str, handler: H)
     where
         H: Handler<Args>,
-        Args: Send + Sync + 'static,
+        Args: Send + 'static,
     {
         self.add_route(Method::PUT, path, handler);
     }
@@ -188,7 +188,7 @@ impl Router {
     pub fn delete<H, Args>(&mut self, path: &str, handler: H)
     where
         H: Handler<Args>,
-        Args: Send + Sync + 'static,
+        Args: Send + 'static,
     {
         self.add_route(Method::DELETE, path, handler);
     }
@@ -197,7 +197,7 @@ impl Router {
     pub fn patch<H, Args>(&mut self, path: &str, handler: H)
     where
         H: Handler<Args>,
-        Args: Send + Sync + 'static,
+        Args: Send + 'static,
     {
         self.add_route(Method::PATCH, path, handler);
     }
@@ -248,7 +248,7 @@ impl Router {
     fn add_route<H, Args>(&mut self, method: Method, path: &str, handler: H)
     where
         H: Handler<Args>,
-        Args: Send + Sync + 'static,
+        Args: Send + 'static,
     {
         let mut endpoint: Arc<dyn Endpoint> = Arc::new(HandlerService::new(handler));
 
@@ -267,7 +267,7 @@ impl Router {
     fn describe_route<H, Args>(&mut self, method: &Method, path: &str)
     where
         H: Handler<Args>,
-        Args: Send + Sync + 'static,
+        Args: Send + 'static,
     {
         let info = describe::RouteInfo {
             method: method.clone(),

@@ -149,7 +149,9 @@ pub trait Handler<Args>: Clone + Send + Sync + 'static {
 // Wrapper to convert Handler<Args> into Endpoint
 pub(crate) struct HandlerService<H, Args> {
     handler: H,
-    _marker: std::marker::PhantomData<Args>,
+    // fn() -> Args: the service never holds an Args, so it is Sync even
+    // when an extractor (a pooled connection, say) is only Send.
+    _marker: std::marker::PhantomData<fn() -> Args>,
 }
 
 impl<H, Args> HandlerService<H, Args> {
@@ -164,7 +166,7 @@ impl<H, Args> HandlerService<H, Args> {
 impl<H, Args> Endpoint for HandlerService<H, Args>
 where
     H: Handler<Args>,
-    Args: Send + Sync + 'static,
+    Args: Send + 'static,
 {
     fn call(&self, req: ToxiRequest) -> Pin<Box<dyn Future<Output = Result<ToxiResponse>> + Send>> {
         self.handler.call(req)
@@ -345,7 +347,7 @@ impl<H, Args> IntoHandler<Args> for H where H: Handler<Args> {}
 pub fn handler_fn<H, Args>(handler: H) -> H
 where
     H: IntoHandler<Args>,
-    Args: Send + Sync + 'static,
+    Args: Send + 'static,
 {
     handler
 }

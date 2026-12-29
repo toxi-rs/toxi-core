@@ -38,6 +38,7 @@ which remains the full documentation hub.
 
 ### Changed
 
+- A handler argument only has to be `Send`, not `Sync`, so an extractor can hand out a pooled connection that is not `Sync`, such as Diesel's `SqliteConnection` or sqlx's `AnyConnection`.
 - HTTP/3 runs on `h3` 0.0.9 and `h3-quinn` 0.0.12.
 - **Breaking:** the request body extractor is now `RawBody<T>`. `Body` at the crate root is the body type.
 - **Breaking:** `Result<T>` is now `Result<T, E = Error>`, so it no longer hides `std::result::Result` from derive macros in the same module.
