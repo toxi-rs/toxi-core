@@ -22,6 +22,8 @@ fn certs() -> Option<PathBuf> {
     dir.join("cert.pem").exists().then_some(dir)
 }
 
+// The server binds 127.0.0.1, so clients dial that and not "localhost",
+// which resolves to ::1 first on some machines. The cert carries both.
 fn free_udp_port() -> SocketAddr {
     let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     sock.local_addr().unwrap()
@@ -147,7 +149,7 @@ async fn streams_datagrams_and_a_clean_close() {
     };
     let (addr, mut closes) = serve(&dir).await;
     let endpoint = client(&dir);
-    let url = format!("https://localhost:{}/session", addr.port());
+    let url = format!("https://127.0.0.1:{}/session", addr.port());
     let conn = tokio::time::timeout(Duration::from_secs(10), connect(&endpoint, &url))
         .await
         .expect("connect in time")
@@ -204,7 +206,7 @@ async fn the_server_can_end_a_session() {
     let Some(dir) = certs() else { return };
     let (addr, _closes) = serve(&dir).await;
     let endpoint = client(&dir);
-    let url = format!("https://localhost:{}/bye", addr.port());
+    let url = format!("https://127.0.0.1:{}/bye", addr.port());
     let conn = connect(&endpoint, &url).await.expect("session");
     let mut note = conn.open_uni().await.unwrap().await.unwrap();
     note.write_all(b"bye?").await.unwrap();
@@ -225,9 +227,9 @@ async fn an_unknown_path_is_refused() {
     let (addr, _closes) = serve(&dir).await;
     let endpoint = client(&dir);
     // wait for the listener through a path that works
-    let ok = format!("https://localhost:{}/session", addr.port());
+    let ok = format!("https://127.0.0.1:{}/session", addr.port());
     drop(connect(&endpoint, &ok).await.expect("listener up"));
-    let url = format!("https://localhost:{}/nowhere", addr.port());
+    let url = format!("https://127.0.0.1:{}/nowhere", addr.port());
     let refused = endpoint.connect(&url).await;
     assert!(refused.is_err(), "a session on an unregistered path came up");
 }
