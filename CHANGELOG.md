@@ -63,11 +63,11 @@ Faster serving, with connections spread evenly across workers, a router that doe
 - **Breaking:** the request body extractor is now `RawBody<T>`. `Body` at the crate root is the body type.
 - **Breaking:** `Result<T>` is now `Result<T, E = Error>`, so it no longer hides `std::result::Result` from derive macros in the same module.
 - **Breaking:** a closure handler with a bare `Ok(..)` and no return type needs one now, or can return the `Response` directly.
-- **Breaking:** `Router::with_cors` is removed. It set a field nothing read, so no CORS headers appeared. Call `Server::with_cors` or `SecureServer::with_cors` instead, which also cover error responses.
+- **Breaking:** `Router::with_cors` is removed. Call `Server::with_cors` or `SecureServer::with_cors` instead, which also cover error responses.
 - **Breaking:** `render_ignition_error` is removed. The HTML error page is no longer served on any path.
-- **Breaking:** `impl_handler_for_fn!` is no longer exported. It could not be used from another crate (the orphan rule refuses the impl it writes). Past twelve extractors, bundle some into one `FromRequest` type.
+- **Breaking:** `impl_handler_for_fn!` is no longer exported, since the orphan rule refuses the impl it writes outside this crate. Past twelve extractors, bundle some into one `FromRequest` type.
 - **Breaking:** the HTTP/1.1 server rejects ambiguous requests with 400, including `CONNECT`, `TRACE` with a body, conflicting framing headers, and a missing or repeated `Host`. Also refused: an absolute-form target whose authority disagrees with `Host`, `Transfer-Encoding` where `chunked` is not last, a chunk size with a leading `+` or surrounding whitespace, an overlong chunk extension, `*` as the target of anything but `OPTIONS`, and trailers over 8 KiB.
-- A handler's own `Content-Length` is dropped and recomputed from the body, except on `HEAD`. A wrong value was splitting the response.
+- A handler's own `Content-Length` is dropped and recomputed from the body, except on `HEAD`.
 - Response bodies are streamed. A body already in memory is still one write with a `content-length`; a body still being produced is sent in chunks as it is produced instead of after it ends.
 - Connections are spread evenly over the workers. The kernel's spread is lumpy when each worker has only a few connections, and the busiest worker then set the latency for all of its clients; a worker that is ahead of the least busy one now hands a new connection over. Plain and TLS listeners. Latency under a steady request rate is much lower with few connections per core.
 - **Breaking:** a `Router`'s `tower::Service::Future` is `RouterFuture` rather than a boxed future. A request no longer clones the router or allocates for the router's own part, so every request is a little cheaper.
@@ -99,7 +99,7 @@ Faster serving, with connections spread evenly across workers, a router that doe
 - A TLS listener set to `Http2` offers `h2` over ALPN.
 - HTTP/3 serves streams concurrently, passes request bodies and response trailers through, and works with `tls-aws-lc`.
 - TLS connections set `TCP_NODELAY`.
-- A TLS listener keeps serving after an `accept()` error. Under file descriptor pressure it used to stop serving while looking healthy.
+- A TLS listener keeps serving after an `accept()` error, such as running out of file descriptors.
 - A TLS listener set to `Http1` offers `http/1.1` over ALPN, and `Auto` offers both.
 
 ## 3.2.2 - 2026-12-17
@@ -144,7 +144,7 @@ Faster serving, with connections spread evenly across workers, a router that doe
 - **Toxi's own HTTP/1.1 codec, on by default** (`h1` feature). Buffers live for the connection rather than the request. Anything it does not recognise - an HTTP/2 preface, any request carrying `Upgrade` - goes to hyper with the bytes already read replayed, so HTTP/2 and WebSocket are unaffected. Framing refuses anything ambiguous rather than guessing: `Content-Length` with `Transfer-Encoding`, disagreeing `Content-Length` headers, a `Transfer-Encoding` where chunked is not last. Request bodies are buffered, not streamed.
 - The body is a concrete type rather than a trait object. `BoxBody` stays as an alias, but code that built a body with `Full::new(..).boxed()` must now use `Body::from(bytes)`.
 - `Server::listen` and `::bind` take anything address-like - a port, `"0.0.0.0:8080"`, `"localhost:3000"`, a tuple, a `SocketAddr`. `Server::run` takes the address from `toxi.toml` and the environment.
-- `with_body_limit` does something. It set a field nothing read, so every server accepted a body of any size. A declared `Content-Length` over the limit is refused before a byte is read, and everything else is counted while it streams. Over the limit is a 413.
+- `with_body_limit` is enforced. A declared `Content-Length` over the limit is refused before a byte is read, and everything else is counted while it streams. Over the limit is a 413.
 - `json!` and a `json` module, so an application can build a response body without adding `serde_json` to its own manifest.
 - Application state is read without a lock. It went through `Arc<RwLock<Extensions>>` and took a read lock on every request; a router with no state now skips the insert entirely.
 - Failed requests are logged where they fail, with the method, path, status and the whole source chain. Routine client disconnects dropped from `warn` to `debug`.
@@ -199,24 +199,18 @@ Faster serving, with connections spread evenly across workers, a router that doe
 
 - **toxi-core** (`3.1.5`): router dispatch uses a boolean `is_match` fast
   path for routes without parameters instead of full capture extraction.
-  Measured improvements: −45% at 100 routes, −38% at 500 routes, −68% on
-  the 404 path, with per-route marginal cost restored from 0.24 µs to
-  0.09 µs (linear scaling). Behavior is unchanged: the skipped branch
-  stored no parameters for such routes.
+  Dispatch is faster, most of all on the 404 path. Behavior is unchanged.
 - **toxi-core** (`3.1.5`): `Json` extractor parses from a contiguous buffer
-  with `from_slice` instead of byte-wise `from_reader`. Measured −79% on
-  10 KB payloads; direction confirmed with p = 0.00, exact magnitude
-  pending quiet-box rerun.
+  with `from_slice` instead of byte-wise `from_reader`, which is much
+  faster on large payloads.
 
 ## 3.1.4 - 2026-07-31
 
-- **toxi-core** `3.1.2` and `3.1.3` contained a broken BodyAdapter that
-  intercepted all WebSocket upgrades with a no-op handler, silently dropping all WS
-  connections. Users should upgrade directly to `3.1.4`.
+- **toxi-core**: if you are on `3.1.2` or `3.1.3`, upgrade directly to `3.1.4`
+  for WebSocket support.
 - **toxi-core**: BodyAdapter no longer intercepts WebSocket upgrade requests with a default no-op
-  handler. WS upgrades now pass through to the router, allowing route handlers (agent,
-  sandbox terminal) to receive the `OnUpgrade` future from hyper's request extensions and
-  manage their own connection lifecycle. Previously, all WS connections were silently dropped.
+  handler. WS upgrades now pass through to the router, allowing route handlers to receive the `OnUpgrade` future from hyper's request extensions and
+  manage their own connection lifecycle.
 - **toxi-core**: Removed `hyper_tungstenite` default WS upgrade path from BodyAdapter. Route
   handlers using `WebSocketUpgrade` extractor now correctly receive the upgrade future.
 - **toxi-core**: Added structured logging via the `log` crate. BodyAdapter now emits

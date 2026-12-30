@@ -386,8 +386,7 @@ mod budget {
 
     /// A host with the memory for a million should be allowed a million.
     /// A flat ceiling on top of the memory term only ever overrides a host
-    /// that really does have the room, and it cost four fifths of the
-    /// arena's held-connection profile.
+    /// that really does have the room.
     #[test]
     fn a_host_with_room_for_a_million_gets_it() {
         // 32 GiB available: a quarter of it at 8 KiB each is 1,048,576.
