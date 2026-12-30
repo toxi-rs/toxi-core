@@ -6,8 +6,10 @@
 //! out as ordinary `ToxiRequest`s and go through the same `Service` as the
 //! TCP paths, so a router does not know which one it is on.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use h3::server::RequestStream;
@@ -15,6 +17,7 @@ use http::{Request, Response};
 use http_body_util::BodyExt;
 use quinn::{Endpoint, ServerConfig as QuinnServerConfig};
 use rustls::ServerConfig;
+use tokio::sync::{mpsc, watch, Semaphore};
 use tower_service::Service;
 
 use crate::error::Result;
@@ -26,6 +29,9 @@ const MAX_BODY: usize = 10 * 1024 * 1024;
 pub struct Http3Server<S> {
     service: S,
     max_body: usize,
+    max_connections: Option<usize>,
+    shutdown_grace: Duration,
+    stop: Option<crate::server::bound::Stop>,
     #[cfg(feature = "webtransport")]
     pub(crate) webtransport: crate::server::webtransport::Routes,
 }
@@ -35,6 +41,9 @@ impl<S: crate::service::HttpService> Http3Server<S> {
         Self {
             service,
             max_body: MAX_BODY,
+            max_connections: None,
+            shutdown_grace: crate::server::DEFAULT_SHUTDOWN_GRACE,
+            stop: None,
             #[cfg(feature = "webtransport")]
             webtransport: Default::default(),
         }
@@ -43,6 +52,30 @@ impl<S: crate::service::HttpService> Http3Server<S> {
     /// Refuse request bodies larger than this.
     pub fn with_body_limit(mut self, max_bytes: usize) -> Self {
         self.max_body = max_bytes;
+        self
+    }
+
+    /// Cap concurrent QUIC connections. A client past the cap is refused
+    /// during the handshake and can retry or fall back to TCP.
+    ///
+    /// Unset, there is no cap. QUIC connections share one UDP socket, so
+    /// the descriptor limit that bounds the TCP listeners does not apply.
+    pub fn max_connections(mut self, total: usize) -> Self {
+        self.max_connections = Some(total.max(1));
+        self
+    }
+
+    /// How long a shutdown waits for in-flight requests. 30 seconds by
+    /// default, the same as [`Server`](crate::Server).
+    pub fn shutdown_timeout(mut self, grace: Duration) -> Self {
+        self.shutdown_grace = grace;
+        self
+    }
+
+    /// Also shut down when `signal` finishes, as well as on Ctrl-C or
+    /// SIGTERM. Handy for running beside another listener, or in tests.
+    pub fn with_shutdown_signal(mut self, signal: impl Future<Output = ()> + Send + 'static) -> Self {
+        self.stop = Some(Box::pin(signal));
         self
     }
 
@@ -64,6 +97,11 @@ impl<S: crate::service::HttpService> Http3Server<S> {
     /// A config with a client certificate verifier asks for client
     /// certificates, and a verified chain reaches handlers as
     /// [`PeerIdentity`](crate::tls::PeerIdentity).
+    ///
+    /// Ctrl-C or SIGTERM (or the [`with_shutdown_signal`](Self::with_shutdown_signal)
+    /// future) stops new connections, sends each open one a GOAWAY, waits
+    /// up to [`shutdown_timeout`](Self::shutdown_timeout) for requests in
+    /// flight, then closes the endpoint and returns.
     pub async fn listen(self, addr: SocketAddr, mut tls_config: ServerConfig) -> Result<()> {
         // A QUIC handshake with no ALPN is rejected by every HTTP/3 client, so
         // set it here rather than trusting the caller to have done it.
@@ -78,12 +116,40 @@ impl<S: crate::service::HttpService> Http3Server<S> {
 
         log::info!("Listening on https://{addr} (HTTP/3)");
 
-        while let Some(incoming) = endpoint.accept().await {
+        let mut shutdown = crate::server::accept::shutdown_channel_or(self.stop);
+        let permits = self.max_connections.map(|cap| Arc::new(Semaphore::new(cap)));
+        // every connection task holds a sender; recv gives None once the
+        // last one is gone
+        let (drain, mut drained) = mpsc::channel::<()>(1);
+        let (closing_tx, closing) = watch::channel(false);
+
+        loop {
+            let incoming = tokio::select! {
+                incoming = endpoint.accept() => match incoming {
+                    Some(incoming) => incoming,
+                    None => break,
+                },
+                _ = shutdown.changed() => break,
+            };
+            let permit = match &permits {
+                Some(permits) => match permits.clone().try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        log::debug!("at the HTTP/3 connection limit, refusing a connection");
+                        incoming.refuse();
+                        continue;
+                    }
+                },
+                None => None,
+            };
             let service = self.service.clone().into_http_service();
             let max_body = self.max_body;
+            let token = drain.clone();
+            let closing = closing.clone();
             #[cfg(feature = "webtransport")]
             let routes = self.webtransport.clone();
             tokio::spawn(async move {
+                let _held = (permit, token);
                 let conn = match incoming.await {
                     Ok(c) => c,
                     Err(e) => {
@@ -100,12 +166,28 @@ impl<S: crate::service::HttpService> Http3Server<S> {
                     }
                     return;
                 }
-                if let Err(e) = Http3Server::<S::Service>::handle_connection(conn, service, max_body).await {
+                if let Err(e) = Http3Server::<S::Service>::handle_connection(conn, service, max_body, closing).await {
                     log::debug!("h3 connection ended: {e}");
                 }
             });
         }
 
+        // Refuse new handshakes from here; the socket stays up so the
+        // open connections can finish.
+        endpoint.set_server_config(None);
+        drop(drain);
+        let _ = closing_tx.send(true);
+        log::info!("HTTP/3 no longer accepting new connections. Waiting for in-flight requests...");
+
+        if tokio::time::timeout(self.shutdown_grace, drained.recv()).await.is_err() {
+            log::warn!(
+                "HTTP/3 shutdown deadline of {:?} reached with requests still in flight, closing them",
+                self.shutdown_grace
+            );
+        }
+        endpoint.close(quinn::VarInt::from_u32(0x100), b"shutting down");
+        // lets the close frames go out; bounded in case a peer never answers
+        let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
         Ok(())
     }
 
@@ -116,21 +198,46 @@ where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = crate::error::Error> + Clone + Send + Sync + 'static,
     S::Future: Send + 'static,
 {
-    async fn handle_connection(quic_conn: quinn::Connection, service: S, max_body: usize) -> Result<()> {
+    async fn handle_connection(
+        quic_conn: quinn::Connection,
+        service: S,
+        max_body: usize,
+        mut closing: watch::Receiver<bool>,
+    ) -> Result<()> {
         let peer = peer_of(&quic_conn);
+        let quic = quic_conn.clone();
 
         let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(quic_conn))
             .await
             .map_err(|e| crate::error::Error::InternalServerError(e.to_string()))?;
 
+        // Dropping h3_conn closes the connection, so it has to outlive the
+        // streams it spawned. Each holds a sender; recv is None when all are done.
+        let (live, mut done) = mpsc::channel::<()>(1);
+
         loop {
-            match h3_conn.accept().await {
+            // the watch guard is not Send, so it is dropped inside here
+            let told = async {
+                let _ = closing.wait_for(|c| *c).await;
+            };
+            let accepted = tokio::select! {
+                accepted = h3_conn.accept() => Some(accepted),
+                _ = told => None,
+            };
+            let Some(accepted) = accepted else {
+                // GOAWAY: what was accepted is served, nothing new is
+                let _ = h3_conn.shutdown(1).await;
+                break;
+            };
+            match accepted {
                 Ok(Some(resolver)) => {
                     let service = service.clone();
                     let peer = peer.clone();
+                    let live = live.clone();
                     // one task per stream. awaiting here instead served a
                     // connection's 64 streams one at a time.
                     tokio::spawn(async move {
+                        let _live = live;
                         let (req, stream) = match resolver.resolve_request().await {
                             Ok(pair) => pair,
                             Err(e) => {
@@ -151,6 +258,12 @@ where
             }
         }
 
+        drop(live);
+        let _ = done.recv().await;
+        // A finished stream can still have data in flight, and closing the
+        // connection now would throw it away. After a GOAWAY the client
+        // closes once its responses are in; give it a moment to.
+        let _ = tokio::time::timeout(Duration::from_secs(1), quic.closed()).await;
         Ok(())
     }
 

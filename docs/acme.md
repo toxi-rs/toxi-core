@@ -117,10 +117,7 @@ let addr = "0.0.0.0:443".parse().unwrap();
 let h3 = Http3Server::new(router.clone()).listen(addr, auto.rustls_config(&[b"h3"])?);
 let tcp = SecureServer::new(router).auto_tls(auto).listen(addr);
 
-tokio::select! {
-    outcome = tcp => outcome,
-    outcome = h3 => outcome,
-}
+tokio::try_join!(tcp, h3).map(|_| ())
 ```
 
 The TCP listener runs the renewal, since that is where the challenge is

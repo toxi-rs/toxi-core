@@ -4,6 +4,17 @@ Per-crate history extracted from the monolith changelog
 ([toxi-rs/toxi-core](https://github.com/toxi-rs/toxi-core/blob/main/CHANGELOG.md)),
 which remains the full documentation hub.
 
+## Unreleased
+
+### Added
+
+- `Http3Server` shuts down gracefully. On Ctrl-C or SIGTERM it stops taking new connections, sends each open one a GOAWAY, waits up to `shutdown_timeout` (30 seconds by default) for requests in flight, and returns. `with_shutdown_signal(future)` adds a trigger of your own.
+- `Http3Server::max_connections` caps concurrent QUIC connections. A client past the cap is refused during the handshake.
+
+### Changed
+
+- The deprecated `Server::listen_h3` passes its connection cap and shutdown timeout to the HTTP/3 half, and both halves drain on the same signal.
+
 ## 4.0.0 - 2026-12-18
 
 ### Added

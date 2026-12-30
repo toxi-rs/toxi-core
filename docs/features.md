@@ -86,9 +86,9 @@ toxi_core::Server::new(router)
 HTTP/3 over QUIC using `quinn` and `h3`. It adds a fair number of
 dependencies, so it is not part of the facade's `full` feature.
 
-Current limits: one UDP socket per listener, no graceful shutdown, no
-connection cap, and request and response bodies are buffered rather than
-streamed. See [server.md](server.md#http3) for how to run it.
+It shuts down gracefully and takes a connection cap. Current limits: one
+UDP socket per listener, and request and response bodies are buffered
+rather than streamed. See [server.md](server.md#http3) for how to run it.
 
 ## webtransport
 

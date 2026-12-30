@@ -28,10 +28,8 @@ impl<S: crate::service::HttpService> Server<S> {
     ///     .with_body_limit(2 * 1024 * 1024)
     ///     .listen(addr);
     ///
-    /// tokio::select! {
-    ///     outcome = tcp => outcome,
-    ///     outcome = h3 => outcome,
-    /// }
+    /// // both drain on Ctrl-C or SIGTERM; a bind failure ends both
+    /// tokio::try_join!(tcp, h3).map(|_| ())
     /// ```
     ///
     /// What this does until it goes: the TCP half is a `SecureServer`
@@ -39,8 +37,9 @@ impl<S: crate::service::HttpService> Server<S> {
     /// count, connection cap, SO_REUSEPORT setting, drain delay and
     /// shutdown grace, negotiating h2 or HTTP/1.1 over ALPN against the
     /// certificate given here. The UDP half is an `Http3Server` on the
-    /// same address. Either half returning ends both, so a bind failure on
-    /// either one is returned from here.
+    /// same address, with the same connection cap and shutdown grace. Both
+    /// drain on a shutdown signal, and a bind failure on either half is
+    /// returned from here.
     ///
     /// `cert_pem` and `key_pem` are PEM text, not paths, and the key has
     /// to be PKCS#8.
@@ -84,15 +83,15 @@ impl<S: crate::service::HttpService> Server<S> {
             tcp = tcp.max_connections(cap);
         }
 
-        let udp = Http3Server::new(self.service)
+        let mut udp = Http3Server::new(self.service)
             .with_body_limit(self.max_body_size)
-            .listen(addr, h3_tls);
-
-        // Whichever stops first stops the pair. A half that failed to bind
-        // is the usual reason, and that error is this function's answer.
-        tokio::select! {
-            outcome = tcp.listen(addr) => outcome,
-            outcome = udp => outcome,
+            .shutdown_timeout(self.shutdown_grace);
+        if let Some(cap) = self.max_connections {
+            udp = udp.max_connections(cap);
         }
+
+        // Both halves drain on the same signal. A half that fails to bind
+        // ends the pair at once, and that error is this function's answer.
+        tokio::try_join!(tcp.listen(addr), udp.listen(addr, h3_tls)).map(|_| ())
     }
 }

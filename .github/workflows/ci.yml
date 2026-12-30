@@ -54,7 +54,7 @@ jobs:
       # aws-lc-rs here, and an HTTP/3 listener is the one that touches all
       # of them.
       - name: Test HTTP/3 against the other crypto provider
-        run: cargo test --no-default-features --features http3,webtransport,acme,tls-aws-lc --test http3_tls --test http3_mtls --test webtransport --test acme
+        run: cargo test --no-default-features --features http3,webtransport,acme,tls-aws-lc --test http3_tls --test http3_mtls --test http3_shutdown --test webtransport --test acme
 
   # Real certificates from Pebble, Let's Encrypt's test server, over both
   # TLS-ALPN-01 and HTTP-01. challtestsrv answers every name with

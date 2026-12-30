@@ -219,6 +219,7 @@ use toxi_core::HttpVersion;
 let addr = "0.0.0.0:443".parse().unwrap();
 let h3 = Http3Server::new(router.clone())
     .with_body_limit(2 * 1024 * 1024)
+    .max_connections(20_000)
     .listen(addr, create_tls_config(cert_pem, key_pem)?);
 let tcp = SecureServer::new(router)
     .with_tls(TlsConfig::new("cert.pem", "key.pem"))
@@ -226,10 +227,8 @@ let tcp = SecureServer::new(router)
     .with_body_limit(2 * 1024 * 1024)
     .listen(addr);
 
-tokio::select! {
-    outcome = tcp => outcome,
-    outcome = h3 => outcome,
-}
+// both drain on Ctrl-C or SIGTERM; a bind failure ends both
+tokio::try_join!(tcp, h3).map(|_| ())
 ```
 
 `create_tls_config` takes PEM text, and the key must be PKCS#8.
@@ -237,10 +236,19 @@ tokio::select! {
 `SecureServer` instead, file paths and client certificate settings
 included. See [tls.md](tls.md#client-certificates-mtls).
 
+On Ctrl-C or SIGTERM, or when the future given to
+`with_shutdown_signal` finishes, the HTTP/3 listener stops taking new
+connections, sends each open connection a GOAWAY, waits up to
+`shutdown_timeout` (30 s by default) for requests in flight, and returns.
+An open WebTransport session keeps it waiting until the session ends or
+the timeout passes. `max_connections(n)` caps concurrent QUIC connections;
+a client past the cap is refused during the handshake. Unset, there is no
+cap.
+
 Limits of HTTP/3 today:
 
 - One UDP socket per listener.
-- No graceful shutdown and no connection limit.
+- No drain delay: new connections are refused as soon as shutdown starts.
 - Request and response bodies are buffered in memory, so streamed responses
   are sent only once complete.
 - No 0-RTT. Datagrams are available to WebTransport sessions only.
