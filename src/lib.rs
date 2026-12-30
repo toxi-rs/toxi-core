@@ -179,6 +179,8 @@ pub mod types;
 /// API versioning with [`ApiVersion`] and [`VersionedRouter`].
 pub mod versioning;
 
+pub mod worker;
+
 /// Backwards-compatible re-exports for cookies and form data.
 pub mod cookie;
 

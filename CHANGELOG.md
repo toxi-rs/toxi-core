@@ -37,6 +37,7 @@ which remains the full documentation hub.
 - tower and tower-http layers wrap a `Router` directly. `Router::layer` takes any of them (compression, CORS, trace, timeout, body limit, set-header, concurrency limit) and puts it around the whole router, misses included; `ServiceBuilder::new().layer(..).service(router)` works too, and `Server::new`, `SecureServer::new`, `Http3Server::new` and the serverless entry points take the result. Handlers are unchanged. A layer's error is answered with its status: 408 for a timeout, 503 for load shedding, 413 for a body over the limit. See the new `service` module and `docs/routing.md`.
 - `Body::wrap` takes any body of bytes, `Sync` or not, and hands a `Body` back as itself with no allocation.
 - `service::HttpService`, the trait `Server::new` asks for, and `service::IntoServiceResponse`, for middleware that sits on top of a router.
+- `worker::PerWorker`, a value each worker thread makes for itself on first use, and `worker::default_count`. Open a client that runs a background task, like a tokio-postgres connection, through it and its queries stay on the worker that serves the request instead of crossing threads. See Workers in `docs/server.md`.
 - `Response` (`ToxiResponse`) implements `Debug`, showing the status, version, headers and the body's kind and length, never the body bytes.
 
 ### Changed

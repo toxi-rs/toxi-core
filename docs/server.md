@@ -120,6 +120,27 @@ far more than its share.
 The worker count is per listener. If one process runs a plain listener and
 a TLS listener, each gets its own set.
 
+A client opened in `main` runs on the main runtime, not on the workers.
+That costs little for a client that does its I/O inside the call, but one
+that drives its socket from a background task, like tokio-postgres or a
+redis multiplexed connection, makes every call cross between threads
+twice. Open those per worker with `worker::PerWorker`, which makes the
+value on each worker the first time that worker asks for it:
+
+```rust,no_run
+use std::sync::Arc;
+use toxi_core::worker::{self, PerWorker};
+
+struct Pool; // your driver's connections
+async fn open(_connections: usize) -> Option<Pool> { Some(Pool) }
+
+// 64 connections for the process, shared out between the workers
+let each = 64usize.div_ceil(worker::default_count());
+let pool = PerWorker::new(move || async move { open(each).await.map(Arc::new) });
+// router.with_state(pool), then in a handler: State(pool): State<PerWorker<Arc<Pool>>>
+// and pool.get().await
+```
+
 `reuse_port(false)` makes startup fail if another process already holds the
 port.
 
