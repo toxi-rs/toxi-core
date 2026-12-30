@@ -74,8 +74,6 @@
 //! `http::Request<B>` to `http::Response<Body>`, so `ServiceBuilder` takes
 //! it as it is. See [`service`](crate::service).
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -87,6 +85,7 @@ use crate::extract::PathParams;
 use crate::types::{ToxiRequest, ToxiResponse};
 
 mod cors;
+mod future;
 #[cfg(feature = "openapi")]
 pub mod describe;
 mod handler;
@@ -94,10 +93,12 @@ mod layer;
 mod tree;
 
 pub use cors::CorsConfig;
+pub use future::RouterFuture;
 pub use handler::{handler_fn, Endpoint, EndpointFuture, EndpointService, Handler, IntoHandler, IntoHandlerResult};
 pub use layer::{EachRoute, RouterLayer, WholeRouter};
 pub(crate) use handler::HandlerService;
 
+use future::Routed;
 use tree::{Lookup, Tree};
 
 /// The central request router.
@@ -331,7 +332,15 @@ impl Router {
     }
 
     /// The route lookup and the handler, with no tower layers.
-    async fn dispatch(&self, mut req: ToxiRequest) -> Result<ToxiResponse> {
+    async fn dispatch(&self, req: ToxiRequest) -> Result<ToxiResponse> {
+        match self.route(req) {
+            Routed::Call(future) => future.await,
+            Routed::Answer(answer) => answer.expect("fresh"),
+        }
+    }
+
+    /// Find the handler and hand it the request, without awaiting it.
+    fn route(&self, mut req: ToxiRequest) -> Routed {
         let method = req.method().clone();
 
         // The lookup borrows the route tree, not the request, so the borrow of
@@ -345,7 +354,7 @@ impl Router {
 
         let (handler, params) = match outcome {
             Ok(found) => found,
-            Err(allowed) => return self.miss(&method, req.uri().path(), allowed),
+            Err(allowed) => return Routed::Answer(Some(self.miss(&method, req.uri().path(), allowed))),
         };
 
         if !params.is_empty() {
@@ -355,7 +364,7 @@ impl Router {
         if let Some(store) = &self.extensions {
             req.extensions_mut().insert(store.clone());
         }
-        handler.call(req).await
+        Routed::Call(handler.call(req))
     }
 
     /// Turn a failed match into a response.
@@ -400,16 +409,20 @@ where
 {
     type Response = http::Response<crate::types::Body>;
     type Error = Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response>> + Send>>;
+    type Future = RouterFuture;
 
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, req: http::Request<B>) -> Self::Future {
-        let router = self.clone();
         let req = crate::service::into_toxi_request(req);
-        Box::pin(async move { router.handle(req).await.map(ToxiResponse::into_inner) })
+        // no clone of the router and no box of our own: the handler's
+        // future is the whole of it
+        RouterFuture(match &self.outer {
+            None => self.route(req),
+            Some(outer) => Routed::Call(self.stack(outer).call(req)),
+        })
     }
 }
 

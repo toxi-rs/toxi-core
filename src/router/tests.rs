@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::types::BoxBody;
+use std::future::Future;
+use std::pin::Pin;
 
 async fn send(router: &Router, method: Method, uri: &str) -> Result<ToxiResponse> {
     let req = http::Request::builder()
