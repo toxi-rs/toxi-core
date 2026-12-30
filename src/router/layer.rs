@@ -98,13 +98,24 @@ where
     fn call(&self, req: ToxiRequest) -> EndpointFuture {
         // tower's contract: a fresh clone, ready, then called
         let mut svc = self.0.clone();
-        Box::pin(async move {
-            crate::service::ready(&mut svc).await.map_err(into_error)?;
-            svc.call(req)
-                .await
-                .map(IntoServiceResponse::into_service_response)
-                .map_err(into_error)
-        })
+        // most layers are ready at once; then only the call is boxed
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match svc.poll_ready(&mut cx) {
+            std::task::Poll::Ready(Ok(())) => {
+                let call = svc.call(req);
+                Box::pin(async move {
+                    call.await.map(IntoServiceResponse::into_service_response).map_err(into_error)
+                })
+            }
+            std::task::Poll::Ready(Err(e)) => Box::pin(std::future::ready(Err(into_error(e)))),
+            std::task::Poll::Pending => Box::pin(async move {
+                crate::service::ready(&mut svc).await.map_err(into_error)?;
+                svc.call(req)
+                    .await
+                    .map(IntoServiceResponse::into_service_response)
+                    .map_err(into_error)
+            }),
+        }
     }
 }
 
@@ -114,9 +125,21 @@ struct Dispatch(Router);
 
 impl Endpoint for Dispatch {
     fn call(&self, req: ToxiRequest) -> EndpointFuture {
-        let router = self.0.clone();
         // outer is None here, so this is the plain lookup
-        Box::pin(async move { Ok(router.answer(req).await) })
+        let (method, uri) = (req.method().clone(), req.uri().clone());
+        let answered = move |result: crate::error::Result<crate::types::ToxiResponse>| match result {
+            Ok(res) => res,
+            Err(e) => {
+                crate::server::adapter::log_failure(&method, &uri, &e);
+                crate::types::ToxiResponse::from(e)
+            }
+        };
+        match self.0.route(req) {
+            super::Routed::Call(call) => Box::pin(async move { Ok(answered(call.await)) }),
+            super::Routed::Answer(answer) => {
+                Box::pin(std::future::ready(Ok(answered(answer.expect("fresh")))))
+            }
+        }
     }
 }
 

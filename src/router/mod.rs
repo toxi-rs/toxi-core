@@ -315,22 +315,6 @@ impl Router {
         }
     }
 
-    /// [`handle`](Self::handle), with a failure turned into its response
-    /// and logged. This is what a layer around the router sees, so a 404
-    /// or a handler error gets its CORS headers, its compression, its
-    /// trace span like any other response.
-    pub(crate) async fn answer(&self, req: ToxiRequest) -> ToxiResponse {
-        let method = req.method().clone();
-        let uri = req.uri().clone();
-        match self.handle(req).await {
-            Ok(res) => res,
-            Err(e) => {
-                crate::server::adapter::log_failure(&method, &uri, &e);
-                ToxiResponse::from(e)
-            }
-        }
-    }
-
     /// The route lookup and the handler, with no tower layers.
     async fn dispatch(&self, req: ToxiRequest) -> Result<ToxiResponse> {
         match self.route(req) {

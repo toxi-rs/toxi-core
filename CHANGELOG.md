@@ -58,6 +58,7 @@ which remains the full documentation hub.
 - Response bodies are streamed. A body already in memory is still one write with a `content-length`; a body still being produced is sent in chunks as it is produced instead of after it ends.
 - Connections are spread evenly over the workers. The kernel's spread is lumpy when each worker has only a few connections, and the busiest worker then set the latency for all of its clients; a worker that is ahead of the least busy one now hands a new connection over. Plain and TLS listeners. Latency under a steady request rate is much lower with few connections per core.
 - **Breaking:** a `Router`'s `tower::Service::Future` is `RouterFuture` rather than a boxed future. A request no longer clones the router or allocates for the router's own part, so every request is a little cheaper.
+- A router with tower layers around it is faster per request: a layer that is ready at once has only its call boxed, and the router inside no longer clones itself for each request.
 - `max_connections` is one limit for the whole process, shared by every worker. Left unset, it comes from the open file limit, up to 16,384.
 - Every listener binds with `SO_REUSEPORT`, so a stale process holding the port no longer makes the bind fail. `reuse_port(false)` restores an exclusive bind.
 - Request bodies have a 30 second idle timeout (`with_body_idle_timeout`), and a `Content-Length` over the body limit gets 413 before `100 Continue` is sent. `with_body_limit` is enforced: an oversized request gets 413 instead of being read in full.
