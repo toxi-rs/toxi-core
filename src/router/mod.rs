@@ -399,6 +399,7 @@ where
         Poll::Ready(Ok(()))
     }
 
+    #[inline]
     fn call(&mut self, req: http::Request<B>) -> Self::Future {
         let req = crate::service::into_toxi_request(req);
         // no clone of the router and no box of our own: the handler's

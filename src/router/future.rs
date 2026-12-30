@@ -21,6 +21,8 @@ pub(super) enum Routed {
 impl Future for RouterFuture {
     type Output = Result<http::Response<Body>>;
 
+    // polled from the server's generic loop in another crate
+    #[inline]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match &mut self.0 {
             Routed::Call(future) => future.as_mut().poll(cx).map(|r| r.map(ToxiResponse::into_inner)),
