@@ -17,6 +17,8 @@ which remains the full documentation hub.
 
 ## 4.0.0 - 2026-12-18
 
+Faster serving, with connections spread evenly across workers, a router that does less work per request, per-worker resources and less memory per connection, and more in one binary: HTTP/1.1, HTTP/2, HTTP/3, gRPC, WebSocket, server-sent events, WebTransport and automatic HTTPS, each behind its own feature.
+
 ### Added
 
 - A handler can return `Json(value)` or `Result<Json<T>, E>`: a 200 with the value as JSON.
