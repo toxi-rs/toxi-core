@@ -10,7 +10,7 @@ use std::time::Duration;
 use hyper::server::conn::{http1, http2};
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tower_service::Service;
@@ -49,17 +49,19 @@ impl<S: Clone> Clone for Secured<S> {
 }
 
 /// Accept TLS connections on one listener until told to stop, then drain.
-pub(super) async fn tls_accept_loop<S>(
-    listener: TcpListener,
+pub(super) async fn tls_accept_loop<S, L>(
+    listener: L,
     secured: Secured<S>,
     mut shutdown: watch::Receiver<bool>,
     grace: Duration,
     drain_delay: Duration,
     announce: bool,
+    mut peers: Option<accept::Peers<std::net::TcpStream>>,
 ) -> Result<()>
 where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
     S::Future: Send + 'static,
+    L: accept::Listener<Io = TcpStream, Moved = std::net::TcpStream>,
 {
     let (drain, mut drained) = tokio::sync::mpsc::channel::<()>(1);
     // Connections are told to stop only once the listener has actually
@@ -70,8 +72,8 @@ where
 
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, _) = match accepted {
+            accepted = accept::next(&listener, peers.is_some()) => {
+                let stream = match accepted {
                     Ok(accepted) => accepted,
                     Err(e) => {
                         // Returning here would drop this worker along with
@@ -91,11 +93,6 @@ where
                     }
                 };
 
-                // Nagle off, for the same reason the cleartext path turns
-                // it off: small responses stall behind delayed ACKs.
-                let _ = stream.set_nodelay(true);
-
-                let secured = secured.clone();
                 let permit = match &secured.permits {
                     Some(permits) => match permits.clone().try_acquire_owned() {
                         Ok(permit) => Some(permit),
@@ -106,13 +103,15 @@ where
                     },
                     None => None,
                 };
-                let closing = conn_rx.clone();
-                let token = drain.clone();
-                tokio::task::spawn(async move {
-                    serve_tls_connection(stream, secured, closing).await;
-                    drop(permit);
-                    drop(token);
-                });
+                // before the handshake, so that work is spread too
+                if let Some(here) = accept::settle::<L>(&peers, stream, permit) {
+                    spawn_tls::<S, L>(here, &secured, &conn_rx, &drain);
+                }
+            }
+            moving = accept::moved_in(&mut peers) => {
+                if let Some(here) = moving.and_then(|m| accept::take::<L>(m, &peers)) {
+                    spawn_tls::<S, L>(here, &secured, &conn_rx, &drain);
+                }
             }
             _ = shutdown.changed(), if stop_accepting_at.is_none() => {
                 if drain_delay.is_zero() {
@@ -130,6 +129,14 @@ where
     }
 
     drop(listener);
+    if let Some(p) = peers.as_mut() {
+        p.inbox.close();
+    }
+    while let Some(moving) = peers.as_mut().and_then(|p| p.inbox.try_recv().ok()) {
+        if let Some(here) = accept::take::<L>(moving, &peers) {
+            spawn_tls::<S, L>(here, &secured, &conn_rx, &drain);
+        }
+    }
     drop(drain);
     let _ = conn_tx.send(true);
 
@@ -151,6 +158,28 @@ where
         }
     }
     Ok(())
+}
+
+fn spawn_tls<S, L: accept::Listener<Io = TcpStream>>(
+    (stream, permit, counted): accept::balance::Here<L>,
+    secured: &Secured<S>,
+    closing: &watch::Receiver<bool>,
+    drain: &tokio::sync::mpsc::Sender<()>,
+) where
+    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+{
+    let secured = secured.clone();
+    let closing = closing.clone();
+    let token = drain.clone();
+    tokio::task::spawn(async move {
+        // Nagle off, as on the cleartext path
+        let _ = stream.set_nodelay(true);
+        serve_tls_connection(stream, secured, closing).await;
+        drop(permit);
+        drop(counted);
+        drop(token);
+    });
 }
 
 /// Handshake one connection and serve it on whichever version ALPN picked.

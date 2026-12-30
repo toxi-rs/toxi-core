@@ -18,7 +18,9 @@ use super::HttpVersion;
 use crate::error::{Error, Result};
 use crate::types::{ToxiRequest, ToxiResponse};
 
+pub(crate) mod balance;
 mod conn;
+mod raw;
 mod signal;
 mod throttle;
 mod workers;
@@ -27,22 +29,40 @@ use conn::serve_connection;
 pub(crate) use signal::{shutdown_channel, shutdown_channel_or};
 pub(crate) use throttle::report_out_of_descriptors;
 pub(crate) use workers::workers;
+pub(crate) use raw::WorkerListener;
+pub(crate) use balance::{moved_in, next, settle, take, Balance, Peers};
+use balance::Counted;
 
 /// A bound socket the accept loop can take connections from.
 ///
 /// TCP and, on unix, a unix domain socket. Everything after the accept is
 /// the same code for both.
-pub(crate) trait Listener: Send + 'static {
+pub(crate) trait Listener: Send + Sync + 'static {
     type Io: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    /// The connection while it moves between worker runtimes.
+    type Moved: Send + 'static;
 
     fn accept_io(&self) -> impl std::future::Future<Output = std::io::Result<Self::Io>> + Send;
 
+    /// A connection not yet on any runtime, for a worker that may pass it on.
+    fn accept_raw(&self) -> impl std::future::Future<Output = std::io::Result<Self::Moved>> + Send {
+        async move { Self::detach(self.accept_io().await?) }
+    }
+
     /// Per-connection socket options, run on the connection's own task.
     fn tune(_io: &Self::Io) {}
+
+    /// Take a connection off this runtime's reactor.
+    fn detach(io: Self::Io) -> std::io::Result<Self::Moved>;
+
+    /// Put it on the current one.
+    fn attach(moved: Self::Moved) -> std::io::Result<Self::Io>;
 }
 
 impl Listener for TcpListener {
     type Io = TcpStream;
+    type Moved = std::net::TcpStream;
 
     fn accept_io(&self) -> impl std::future::Future<Output = std::io::Result<TcpStream>> + Send {
         async move { self.accept().await.map(|(stream, _)| stream) }
@@ -52,6 +72,14 @@ impl Listener for TcpListener {
         // Nagle off: small JSON responses stall behind delayed ACKs otherwise, at
         // negligible packet cost. A failure here doesn't change the common path.
         let _ = stream.set_nodelay(true);
+    }
+
+    fn detach(io: TcpStream) -> std::io::Result<std::net::TcpStream> {
+        io.into_std()
+    }
+
+    fn attach(moved: std::net::TcpStream) -> std::io::Result<TcpStream> {
+        TcpStream::from_std(moved)
     }
 }
 
@@ -163,10 +191,28 @@ pub(crate) fn default_workers() -> usize {
 pub(crate) async fn accept_loop<S, L>(
     listener: L,
     serving: Serving<S>,
+    shutdown: watch::Receiver<bool>,
+    grace: Duration,
+    drain_delay: Duration,
+    announce: bool,
+) -> Result<()>
+where
+    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+    L: Listener,
+{
+    accept_loop_with(listener, serving, shutdown, grace, drain_delay, announce, None).await
+}
+
+/// [`accept_loop`], as one of several workers that even out their load.
+pub(crate) async fn accept_loop_with<S, L>(
+    listener: L,
+    serving: Serving<S>,
     mut shutdown: watch::Receiver<bool>,
     grace: Duration,
     drain_delay: Duration,
     announce: bool,
+    mut peers: Option<Peers<L::Moved>>,
 ) -> Result<()>
 where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
@@ -187,7 +233,7 @@ where
 
     loop {
         tokio::select! {
-            result = listener.accept_io() => {
+            result = balance::next(&listener, peers.is_some()) => {
                 // Returning here would drop the worker and everything on
                 // it. EMFILE is the one that matters, and it arrives when
                 // the server is busiest.
@@ -208,7 +254,6 @@ where
                         continue;
                     }
                 };
-                let serving = serving.clone();
                 // Held for the connection's life; dropped with the task.
                 let permit = match &serving.permits {
                     Some(permits) => match permits.clone().try_acquire_owned() {
@@ -220,13 +265,15 @@ where
                     },
                     None => None,
                 };
-                let closing = conn_rx.clone();
-                let token = drain.clone();
-                tokio::task::spawn(async move {
-                    serve_connection::<S, L>(stream, serving, closing).await;
-                    drop(permit);
-                    drop(token);
-                });
+                let Some((stream, permit, counted)) = balance::settle::<L>(&peers, stream, permit) else {
+                    continue;
+                };
+                spawn_conn::<S, L>(stream, &serving, &conn_rx, &drain, permit, counted);
+            }
+            moving = balance::moved_in(&mut peers) => {
+                if let Some((stream, permit, counted)) = moving.and_then(|m| balance::take::<L>(m, &peers)) {
+                    spawn_conn::<S, L>(stream, &serving, &conn_rx, &drain, permit, counted);
+                }
             }
             _ = shutdown.changed(), if stop_accepting_at.is_none() => {
                 if drain_delay.is_zero() {
@@ -251,6 +298,15 @@ where
     // Nothing new gets in from here. Releasing the listener also releases
     // the port, so a replacement process can bind while this one drains.
     drop(listener);
+    // Senders get theirs back from now on. What already arrived is served.
+    if let Some(p) = peers.as_mut() {
+        p.inbox.close();
+    }
+    while let Some(moving) = peers.as_mut().and_then(|p| p.inbox.try_recv().ok()) {
+        if let Some((stream, permit, counted)) = balance::take::<L>(moving, &peers) {
+            spawn_conn::<S, L>(stream, &serving, &conn_rx, &drain, permit, counted);
+        }
+    }
     drop(drain);
     let _ = conn_tx.send(true);
 
@@ -276,6 +332,29 @@ where
         }
     }
     Ok(())
+}
+
+fn spawn_conn<S, L>(
+    stream: L::Io,
+    serving: &Serving<S>,
+    closing: &watch::Receiver<bool>,
+    drain: &tokio::sync::mpsc::Sender<()>,
+    permit: balance::Permit,
+    counted: Option<Counted<L::Moved>>,
+) where
+    S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
+    S::Future: Send + 'static,
+    L: Listener,
+{
+    let serving = serving.clone();
+    let closing = closing.clone();
+    let token = drain.clone();
+    tokio::task::spawn(async move {
+        serve_connection::<S, L>(stream, serving, closing).await;
+        drop(permit);
+        drop(counted);
+        drop(token);
+    });
 }
 
 #[cfg(test)]

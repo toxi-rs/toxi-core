@@ -108,8 +108,14 @@ in front, the client address is in the header it sets, such as
 ## Workers
 
 Each worker is a thread with its own accept loop and runtime. A connection
-is served on the thread that accepted it. The default is one worker per
+is served start to finish by one worker. The default is one worker per
 core.
+
+The kernel picks which worker accepts a connection, and its spread is
+uneven over a few connections per worker. A worker that already has more
+connections than the least busy one hands the new one over, so the counts
+stay within one or two of each other and no single core ends up carrying
+far more than its share.
 
 The worker count is per listener. If one process runs a plain listener and
 a TLS listener, each gets its own set.

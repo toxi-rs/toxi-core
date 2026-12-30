@@ -33,9 +33,18 @@ pub(crate) struct UnixSocket {
 
 impl Listener for UnixSocket {
     type Io = UnixStream;
+    type Moved = std::os::unix::net::UnixStream;
 
     fn accept_io(&self) -> impl std::future::Future<Output = std::io::Result<UnixStream>> + Send {
         async move { self.listener.accept().await.map(|(stream, _)| stream) }
+    }
+
+    fn detach(io: UnixStream) -> std::io::Result<Self::Moved> {
+        io.into_std()
+    }
+
+    fn attach(moved: Self::Moved) -> std::io::Result<UnixStream> {
+        UnixStream::from_std(moved)
     }
 }
 

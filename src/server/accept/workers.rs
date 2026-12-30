@@ -3,11 +3,10 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tower_service::Service;
 
-use super::{accept_loop, bind, Serving};
+use super::{accept_loop_with, bind, Balance, Serving, WorkerListener};
 use crate::error::{Error, Result};
 use crate::types::{ToxiRequest, ToxiResponse};
 
@@ -30,8 +29,10 @@ where
     let mut first = Some(bind(addr, reuseport)?);
 
     let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<Result<()>>(count);
+    let mut peers = Balance::split(count).into_iter();
 
     for index in 0..count {
+        let peers = peers.next();
         let serving = serving.clone();
         let shutdown = shutdown.clone();
         let done = done_tx.clone();
@@ -55,15 +56,13 @@ where
 
                 let outcome = runtime.block_on(async move {
                     let listener = match listener {
-                        Some(std_listener) => {
-                            std_listener.set_nonblocking(true)?;
-                            TcpListener::from_std(std_listener)?
-                        }
-                        None => bind(addr, reuseport)?,
+                        Some(std_listener) => WorkerListener::new(std_listener)?,
+                        None => WorkerListener::bind(addr, reuseport)?,
                     };
                     // Only the first worker narrates, or shutdown is logged
                     // once per core.
-                    accept_loop(listener, serving, shutdown, grace, drain_delay, index == 0).await
+                    accept_loop_with(listener, serving, shutdown, grace, drain_delay, index == 0, peers)
+                        .await
                 });
                 let _ = done.blocking_send(outcome);
             })

@@ -10,7 +10,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 use super::accept::{tls_accept_loop, Secured};
@@ -302,7 +301,7 @@ impl<S: crate::service::HttpService> SecureServer<S> {
         if count == 1 {
             log::info!("Listening on https://{addr} ({version_str})");
             let listener = accept::bind(addr, reuse_port)?;
-            return tls_accept_loop(listener, secured, shutdown, grace, drain_delay, true).await;
+            return tls_accept_loop(listener, secured, shutdown, grace, drain_delay, true, None).await;
         }
 
         log::info!("Listening on https://{addr} ({version_str}, {count} workers)");
@@ -312,8 +311,10 @@ impl<S: crate::service::HttpService> SecureServer<S> {
         // worker thread.
         let mut first = Some(accept::bind(addr, reuse_port)?);
         let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<Result<()>>(count);
+        let mut peers = accept::Balance::split(count).into_iter();
 
         for index in 0..count {
+            let peers = peers.next();
             let secured = secured.clone();
             let shutdown = shutdown.clone();
             let done = done_tx.clone();
@@ -337,13 +338,10 @@ impl<S: crate::service::HttpService> SecureServer<S> {
 
                     let outcome = runtime.block_on(async move {
                         let listener = match listener {
-                            Some(std_listener) => {
-                                std_listener.set_nonblocking(true)?;
-                                TcpListener::from_std(std_listener)?
-                            }
-                            None => accept::bind(addr, reuse_port)?,
+                            Some(std_listener) => accept::WorkerListener::new(std_listener)?,
+                            None => accept::WorkerListener::bind(addr, reuse_port)?,
                         };
-                        tls_accept_loop(listener, secured, shutdown, grace, drain_delay, index == 0)
+                        tls_accept_loop(listener, secured, shutdown, grace, drain_delay, index == 0, peers)
                             .await
                     });
                     let _ = done.blocking_send(outcome);
