@@ -328,12 +328,17 @@ the timeout passes. `max_connections(n)` caps concurrent QUIC connections;
 a client past the cap is refused during the handshake. Unset, there is no
 cap.
 
+Request and response bodies stream over HTTP/3 as they do over TCP: a
+handler can read an upload before it has all arrived, and a streamed
+response, server-sent events included, goes out as it is produced. The
+body limit (`with_body_limit`, 10 MB by default) holds for a body read
+through an extractor, and a declared length over it is answered 413 before
+anything is read.
+
 Limits of HTTP/3 today:
 
 - One UDP socket per listener.
 - No drain delay: new connections are refused as soon as shutdown starts.
-- Request and response bodies are buffered in memory, so streamed responses
-  are sent only once complete.
 - No 0-RTT. Datagrams are available to WebTransport sessions only.
 
 With the `webtransport` feature, `Http3Server::webtransport(path, handler)`

@@ -136,6 +136,8 @@ pub(crate) mod shutdown;
 mod unix;
 #[cfg(feature = "http3")]
 mod h3_pair;
+#[cfg(feature = "http3")]
+mod h3_body;
 
 pub use adapter::BodyAdapter;
 pub use shutdown::ShutdownHandle;

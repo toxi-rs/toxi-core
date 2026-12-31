@@ -11,17 +11,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::Bytes;
 use h3::server::RequestStream;
 use http::{Request, Response};
-use http_body_util::BodyExt;
 use quinn::{Endpoint, ServerConfig as QuinnServerConfig};
 use rustls::ServerConfig;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tower_service::Service;
 
 use crate::error::Result;
-use crate::types::{Body, ToxiRequest, ToxiResponse};
+use crate::types::{ToxiRequest, ToxiResponse};
 
 /// Request bodies over QUIC are capped the same way the TCP paths cap them.
 const MAX_BODY: usize = 10 * 1024 * 1024;
@@ -277,33 +276,32 @@ where
 
     pub(crate) async fn handle_request(
         h3_request: Request<()>,
-        mut stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+        stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
         mut service: S,
         max_body: usize,
         peer: H3Peer,
     ) -> Result<()> {
         let (parts, _) = h3_request.into_parts();
+        let (mut send, recv) = stream.split();
 
-        // The body used to be thrown away here and every POST saw an empty one.
-        let mut buf = BytesMut::new();
-        loop {
-            match stream.recv_data().await {
-                Ok(Some(mut chunk)) => {
-                    if buf.len() + chunk.remaining() > max_body {
-                        let _ = stream
-                            .send_response(Response::builder().status(413).body(()).unwrap())
-                            .await;
-                        return stream.finish().await.map_err(wrap);
-                    }
-                    buf.extend_from_slice(chunk.copy_to_bytes(chunk.remaining()).as_ref());
-                }
-                Ok(None) => break,
-                Err(e) => return Err(wrap(e)),
-            }
+        // A declared length over the limit is refused before a byte is read.
+        let declared = parts
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok());
+        if declared.is_some_and(|len| len > max_body) {
+            send.send_response(Response::builder().status(413).body(()).unwrap())
+                .await
+                .map_err(wrap)?;
+            return send.finish().await.map_err(wrap);
         }
 
-        let body = if buf.is_empty() { Body::empty() } else { Body::from(buf.freeze()) };
+        // The body reaches the handler as it arrives. Extractors that read
+        // it whole hold it to BodyLimit, and past the limit it fails.
+        let body = crate::server::h3_body::incoming(recv, max_body);
         let mut toxi_req = Request::from_parts(parts, body);
+        toxi_req.extensions_mut().insert(crate::extract::BodyLimit(max_body));
         peer.stamp(toxi_req.extensions_mut());
 
         // Kept for the log line, which is written after the request has
@@ -324,24 +322,11 @@ where
         };
 
         let (res_parts, res_body) = response.into_inner().into_parts();
-        let collected = res_body.collect().await.map_err(wrap)?;
-        // trailers ride the same stream, after the data
-        let trailers = collected.trailers().cloned();
-        let bytes = collected.to_bytes();
-
-        stream
-            .send_response(Response::from_parts(res_parts, ()))
+        send.send_response(Response::from_parts(res_parts, ()))
             .await
             .map_err(wrap)?;
-
-        if !bytes.is_empty() {
-            stream.send_data(bytes).await.map_err(wrap)?;
-        }
-        if let Some(t) = trailers {
-            stream.send_trailers(t).await.map_err(wrap)?;
-        }
-
-        stream.finish().await.map_err(wrap)
+        crate::server::h3_body::outgoing(&mut send, res_body).await?;
+        send.finish().await.map_err(wrap)
     }
 }
 
@@ -371,7 +356,7 @@ impl H3Peer {
     }
 }
 
-fn wrap<E: std::fmt::Display>(e: E) -> crate::error::Error {
+pub(crate) fn wrap<E: std::fmt::Display>(e: E) -> crate::error::Error {
     crate::error::Error::InternalServerError(e.to_string())
 }
 

@@ -14,6 +14,7 @@ which remains the full documentation hub.
 - `ClientBuilder::redirect(RedirectPolicy::follow(n))` follows redirects: up to `n` hops, the same scheme unless `.any_scheme()` is set, with `authorization`, `proxy-authorization` and `cookie` left off on a hop to another origin. Redirects are still not followed by default.
 - `Server::with_graceful_shutdown(future)` starts a graceful shutdown when the future finishes, alongside Ctrl-C and SIGTERM. `SecureServer` has it too.
 - `ShutdownHandle` for `Server`, `SecureServer` and `Http3Server` (`with_shutdown_handle`): `shutdown()` starts the stop from your code, `stopping()` resolves when a stop begins whatever started it, and `stopped()` once the requests in flight are done. Tie background tasks to it so they stop with the server.
+- HTTP/3 request and response bodies stream: a handler reads the upload as it arrives, and a streamed response goes out as it is produced instead of once complete.
 - Every request carries the client's address as a `PeerAddr` extension, on TCP, TLS, HTTP/2, HTTP/3 and unix sockets. Take it as an extractor (`PeerAddr` or `Option<PeerAddr>`) or read it from `req.extensions()`. On a unix socket it says so and has no IP. `BodyAdapter::with_peer_addr` sets it for a connection you serve yourself.
 
 ### Changed
