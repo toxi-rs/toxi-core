@@ -194,6 +194,53 @@ Ctrl-C or SIGTERM starts a shutdown:
 3. Each connection finishes its current request and closes.
 4. Anything still running after `shutdown_timeout` is closed.
 
+`listen` returns after step 4, so code after `.await` runs once the
+requests are done.
+
+To stop the server from your own code, pass a future to
+`with_graceful_shutdown`. The shutdown starts when it finishes, and Ctrl-C
+and SIGTERM still work.
+
+To tie background tasks to the stop, use a `ShutdownHandle`. Give a clone
+to `with_shutdown_handle` and keep the rest:
+
+```rust,no_run
+use toxi_core::server::ShutdownHandle;
+use toxi_core::{Result, Router, Server};
+
+# async fn example(router: Router) -> Result<()> {
+let handle = ShutdownHandle::new();
+
+let jobs = {
+    let handle = handle.clone();
+    tokio::spawn(async move {
+        // run until the server begins to stop, whatever started it
+        handle.stopping().await;
+        // then wait for the last request before closing what it uses
+        handle.stopped().await;
+    })
+};
+
+// from anywhere: handle.shutdown() starts the stop, like SIGTERM
+Server::new(router)
+    .with_shutdown_handle(handle.clone())
+    .listen("0.0.0.0:8080")
+    .await?;
+jobs.await.ok();
+# Ok(())
+# }
+```
+
+- `handle.shutdown()` starts a graceful shutdown.
+- `handle.stopping()` resolves when a shutdown begins: from the handle, a
+  signal, or the `with_graceful_shutdown` future.
+- `handle.stopped()` resolves once the listener is closed and the requests
+  in flight are done, or `shutdown_timeout` cut them off.
+
+`SecureServer` and `Http3Server` take the same `with_shutdown_handle`, and
+`SecureServer` takes `with_graceful_shutdown` too. One handle given to
+several listeners stops them together.
+
 ## Timeouts
 
 | Timeout | Default | Meaning |

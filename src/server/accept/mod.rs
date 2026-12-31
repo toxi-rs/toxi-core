@@ -26,7 +26,7 @@ mod throttle;
 mod workers;
 
 use conn::serve_connection;
-pub(crate) use signal::{shutdown_channel, shutdown_channel_or};
+pub(crate) use signal::shutdown_channel_or;
 pub(crate) use throttle::report_out_of_descriptors;
 pub(crate) use workers::workers;
 pub(crate) use raw::WorkerListener;

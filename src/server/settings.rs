@@ -170,6 +170,39 @@ impl<S: HttpService> Server<S> {
         self
     }
 
+    /// Also start a graceful shutdown when `signal` finishes, as well as on
+    /// Ctrl-C or SIGTERM. `listen` returns once the requests in flight are
+    /// done.
+    ///
+    /// ```rust,no_run
+    /// # async fn example(router: toxi_core::Router) -> toxi_core::Result<()> {
+    /// let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    /// # drop(stop);
+    /// toxi_core::Server::new(router)
+    ///     .with_graceful_shutdown(async move {
+    ///         let _ = stopped.await;
+    ///     })
+    ///     .listen(8080)
+    ///     .await
+    /// # }
+    /// ```
+    pub fn with_graceful_shutdown(
+        mut self,
+        signal: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        self.hooks.set_signal(signal);
+        self
+    }
+
+    /// Stop with a [`ShutdownHandle`](super::ShutdownHandle), and follow the
+    /// stop from elsewhere in the app: `handle.stopping()` resolves when it
+    /// begins, whatever began it, and `handle.stopped()` once the requests
+    /// in flight are done.
+    pub fn with_shutdown_handle(mut self, handle: super::ShutdownHandle) -> Self {
+        self.hooks.set_handle(handle);
+        self
+    }
+
     /// Set the HTTP version to serve.
     ///
     /// - `HttpVersion::Http1`: HTTP/1.1 only (default)

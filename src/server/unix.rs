@@ -109,14 +109,14 @@ where
 {
     /// One accept loop on the surrounding runtime. SO_REUSEPORT has no
     /// meaning for a unix socket, so `workers` does not apply here.
-    pub(super) async fn serve_unix(self, path: PathBuf, stop: Option<bound::Stop>) -> Result<()> {
+    pub(super) async fn serve_unix(mut self, path: PathBuf, stop: Option<bound::Stop>) -> Result<()> {
         let version_str = self.version_str();
         let grace = self.shutdown_grace;
         let drain_delay = self.drain_delay;
         let socket = bind(&path, self.unix_mode)?;
 
         let cap = self.connection_cap(1);
-        let shutdown = accept::shutdown_channel_or(stop);
+        let (shutdown, _stopped) = std::mem::take(&mut self.hooks).channel(stop);
         let serving = self.into_serving(cap);
 
         log::info!("Listening on unix:{} ({version_str})", path.display());

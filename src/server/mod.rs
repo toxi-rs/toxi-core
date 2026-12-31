@@ -130,12 +130,14 @@ pub(crate) mod held;
 mod idle;
 pub mod limits;
 mod settings;
+pub(crate) mod shutdown;
 #[cfg(unix)]
 mod unix;
 #[cfg(feature = "http3")]
 mod h3_pair;
 
 pub use adapter::BodyAdapter;
+pub use shutdown::ShutdownHandle;
 use accept::Serving;
 
 /// An HTTP server.
@@ -158,6 +160,7 @@ pub struct Server<S> {
     reuse_port: bool,
     shutdown_grace: std::time::Duration,
     drain_delay: std::time::Duration,
+    pub(crate) hooks: shutdown::Hooks,
     #[cfg(unix)]
     unix_mode: Option<u32>,
     #[cfg(feature = "idle-exit")]
@@ -189,6 +192,7 @@ impl<S: HttpService> Server<S> {
             reuse_port: true,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             drain_delay: std::time::Duration::ZERO,
+            hooks: Default::default(),
             #[cfg(unix)]
             unix_mode: None,
             #[cfg(feature = "idle-exit")]
@@ -272,7 +276,7 @@ where
         }
     }
 
-    async fn serve_tcp(self, addr: SocketAddr, stop: Option<bound::Stop>) -> Result<()> {
+    async fn serve_tcp(mut self, addr: SocketAddr, stop: Option<bound::Stop>) -> Result<()> {
         let version_str = self.version_str();
         let count = self.workers.unwrap_or_else(accept::default_workers).max(1);
         let reuse_port = self.reuse_port && accept::reuseport_supported();
@@ -290,7 +294,7 @@ where
         }
 
         let cap = self.connection_cap(count);
-        let shutdown = accept::shutdown_channel_or(stop);
+        let (shutdown, _stopped) = std::mem::take(&mut self.hooks).channel(stop);
         let serving = self.into_serving(cap);
 
         if count > 1 {

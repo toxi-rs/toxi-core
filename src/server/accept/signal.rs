@@ -2,11 +2,6 @@
 
 use tokio::sync::watch;
 
-/// Listen for the signals that mean "stop", once per process.
-pub(crate) fn shutdown_channel() -> watch::Receiver<bool> {
-    shutdown_channel_or(None)
-}
-
 /// The signals, or `also` finishing, whichever is first.
 pub(crate) fn shutdown_channel_or(
     also: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,

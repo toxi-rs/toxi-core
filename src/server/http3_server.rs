@@ -31,7 +31,7 @@ pub struct Http3Server<S> {
     max_body: usize,
     max_connections: Option<usize>,
     shutdown_grace: Duration,
-    stop: Option<crate::server::bound::Stop>,
+    hooks: crate::server::shutdown::Hooks,
     #[cfg(feature = "webtransport")]
     pub(crate) webtransport: crate::server::webtransport::Routes,
 }
@@ -43,7 +43,7 @@ impl<S: crate::service::HttpService> Http3Server<S> {
             max_body: MAX_BODY,
             max_connections: None,
             shutdown_grace: crate::server::DEFAULT_SHUTDOWN_GRACE,
-            stop: None,
+            hooks: Default::default(),
             #[cfg(feature = "webtransport")]
             webtransport: Default::default(),
         }
@@ -75,7 +75,15 @@ impl<S: crate::service::HttpService> Http3Server<S> {
     /// Also shut down when `signal` finishes, as well as on Ctrl-C or
     /// SIGTERM. Handy for running beside another listener, or in tests.
     pub fn with_shutdown_signal(mut self, signal: impl Future<Output = ()> + Send + 'static) -> Self {
-        self.stop = Some(Box::pin(signal));
+        self.hooks.set_signal(signal);
+        self
+    }
+
+    /// Stop with a [`ShutdownHandle`](crate::server::ShutdownHandle), and
+    /// follow the stop from elsewhere in the app. One handle given to this
+    /// and to the TCP listener beside it stops both.
+    pub fn with_shutdown_handle(mut self, handle: crate::server::ShutdownHandle) -> Self {
+        self.hooks.set_handle(handle);
         self
     }
 
@@ -102,7 +110,7 @@ impl<S: crate::service::HttpService> Http3Server<S> {
     /// future) stops new connections, sends each open one a GOAWAY, waits
     /// up to [`shutdown_timeout`](Self::shutdown_timeout) for requests in
     /// flight, then closes the endpoint and returns.
-    pub async fn listen(self, addr: SocketAddr, mut tls_config: ServerConfig) -> Result<()> {
+    pub async fn listen(mut self, addr: SocketAddr, mut tls_config: ServerConfig) -> Result<()> {
         // A QUIC handshake with no ALPN is rejected by every HTTP/3 client, so
         // set it here rather than trusting the caller to have done it.
         if !tls_config.alpn_protocols.iter().any(|p| p == b"h3") {
@@ -116,7 +124,7 @@ impl<S: crate::service::HttpService> Http3Server<S> {
 
         log::info!("Listening on https://{addr} (HTTP/3)");
 
-        let mut shutdown = crate::server::accept::shutdown_channel_or(self.stop);
+        let (mut shutdown, _stopped) = std::mem::take(&mut self.hooks).channel(None);
         let permits = self.max_connections.map(|cap| Arc::new(Semaphore::new(cap)));
         // every connection task holds a sender; recv gives None once the
         // last one is gone

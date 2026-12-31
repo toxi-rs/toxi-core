@@ -36,6 +36,7 @@ pub struct SecureServer<S> {
     shutdown_grace: Duration,
     drain_delay: Duration,
     raise_file_limit: bool,
+    hooks: crate::server::shutdown::Hooks,
     #[cfg(feature = "acme")]
     auto_tls: Option<super::AutoTls>,
 }
@@ -60,6 +61,7 @@ impl<S: crate::service::HttpService> SecureServer<S> {
             reuse_port: true,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             drain_delay: Duration::ZERO,
+            hooks: Default::default(),
             #[cfg(feature = "acme")]
             auto_tls: None,
         }
@@ -218,6 +220,20 @@ impl<S: crate::service::HttpService> SecureServer<S> {
         self
     }
 
+    /// Also start a graceful shutdown when `signal` finishes, as well as
+    /// on Ctrl-C or SIGTERM.
+    pub fn with_graceful_shutdown(mut self, signal: impl std::future::Future<Output = ()> + Send + 'static) -> Self {
+        self.hooks.set_signal(signal);
+        self
+    }
+
+    /// Stop with a [`ShutdownHandle`](crate::server::ShutdownHandle), and
+    /// follow the stop from elsewhere in the app.
+    pub fn with_shutdown_handle(mut self, handle: crate::server::ShutdownHandle) -> Self {
+        self.hooks.set_handle(handle);
+        self
+    }
+
     /// Start the server.
     ///
     /// Handles SIGTERM and Ctrl-C: the listener closes at once, live
@@ -296,7 +312,7 @@ impl<S: crate::service::HttpService> SecureServer<S> {
             );
         }
 
-        let shutdown = accept::shutdown_channel();
+        let (shutdown, _stopped) = std::mem::take(&mut self.hooks).channel(None);
 
         if count == 1 {
             log::info!("Listening on https://{addr} ({version_str})");
@@ -386,6 +402,7 @@ impl<S: crate::service::HttpService> SecureServer<S> {
             server = server.max_connections(cap);
         }
         server = server.raise_file_limit(self.raise_file_limit);
+        server.hooks = self.hooks;
         server.listen(addr).await
     }
 }
