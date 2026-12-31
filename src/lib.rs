@@ -100,6 +100,9 @@ pub mod error;
 
 pub mod addr;
 
+/// The address of the client on the other end of a connection.
+pub mod peer;
+
 /// Request extractors for pulling typed data from incoming requests.
 ///
 /// Built-in extractors: [`Json<T>`](extract::Json), [`Path<T>`](extract::Path),
@@ -201,6 +204,7 @@ pub use error::{AnyError, AnyResult, Error, Result};
 /// Common request extractors.
 pub use extract::{FromRequest, Json, Path, Query, State, Form, Cookies, RawBody, Trace, WebSocketUpgrade, PathParams};
 pub use addr::{ListenAddr, ListenTarget};
+pub use peer::PeerAddr;
 pub use json::Value;
 pub use params::{ParamValue, Params};
 

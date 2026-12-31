@@ -100,10 +100,39 @@ only the intended users can enter.
 A unix socket is served by one accept loop on the runtime that called
 `listen`. `workers` and `reuse_port` do not apply to it.
 
-A unix connection has no IP address. Toxi does not attach a peer address to
-requests on any listener, so nothing in Toxi expects one. When a proxy sits
-in front, the client address is in the header it sets, such as
-`X-Forwarded-For`, and that is what to key logging or rate limiting on.
+A unix connection has no IP address. Its requests still carry a
+`PeerAddr`, one where `is_unix()` is true and `ip()` is `None` (see
+[Client address](#client-address)). When a proxy sits in front, the client
+address is in the header it sets, such as `X-Forwarded-For`, and that is
+what to key logging or rate limiting on.
+
+## Client address
+
+Every request carries the address of the connection it came in on, as a
+`PeerAddr` in its extensions. That holds for plain TCP, TLS, HTTP/2,
+HTTP/3 and unix sockets. Take it as an extractor:
+
+```rust
+use toxi_core::{PeerAddr, Response, Result};
+
+async fn whoami(peer: PeerAddr) -> Result<Response> {
+    Ok(Response::text(match peer.ip() {
+        Some(ip) => ip.to_string(),
+        None => "unix socket".to_string(),
+    }))
+}
+```
+
+A layer or middleware reads it with `req.extensions().get::<PeerAddr>()`.
+On a unix socket `ip()` is `None` and `unix_path()` is the client's socket
+file, which most clients do not bind, so it is usually `None` as well.
+
+A router called directly, as in a unit test, has no connection and so no
+`PeerAddr`. The `PeerAddr` extractor answers 500 there; take
+`Option<PeerAddr>` to handle that case yourself.
+
+This is the address of the socket's other end. Behind a proxy that is the
+proxy; read the client from the header the proxy sets instead.
 
 ## Workers
 

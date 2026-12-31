@@ -87,6 +87,10 @@ impl Listener for WorkerListener {
         let _ = stream.set_nodelay(true);
     }
 
+    fn peer(stream: &TcpStream) -> Option<crate::PeerAddr> {
+        stream.peer_addr().ok().map(crate::PeerAddr::from)
+    }
+
     fn detach(io: TcpStream) -> std::io::Result<std::net::TcpStream> {
         io.into_std()
     }

@@ -76,7 +76,7 @@ pub(crate) async fn serve_connection<S>(
     quic: quinn::Connection,
     service: S,
     max_body: usize,
-    peer: Option<crate::tls::PeerIdentity>,
+    peer: crate::server::http3_server::H3Peer,
     routes: Routes,
 ) -> Result<()>
 where
@@ -133,9 +133,7 @@ where
     };
 
     let (mut parts, _) = req.into_parts();
-    if let Some(peer) = peer.clone() {
-        parts.extensions.insert(peer);
-    }
+    peer.stamp(&mut parts.extensions);
     let inner = InnerSession::accept(Request::from_parts(parts.clone(), ()), stream, h3_conn)
         .await
         .map_err(|e| Error::InternalServerError(format!("webtransport accept: {e}")))?;
@@ -169,7 +167,7 @@ async fn drive<S>(
     uni_tx: mpsc::Sender<RecvStream>,
     service: S,
     max_body: usize,
-    peer: Option<crate::tls::PeerIdentity>,
+    peer: crate::server::http3_server::H3Peer,
 ) where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
     S::Future: Send + 'static,

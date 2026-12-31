@@ -82,6 +82,7 @@ pub(crate) async fn serve<S, T>(
     write_idle: Option<std::time::Duration>,
     head_timeout: std::time::Duration,
     cors: Option<&std::sync::Arc<crate::server::adapter::ResolvedCors>>,
+    peer: Option<&crate::PeerAddr>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Outcome, std::io::Error>
 where
@@ -221,6 +222,9 @@ where
             request
                 .extensions_mut()
                 .insert(crate::extract::BodyLimit(max_body));
+        }
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(peer.clone());
         }
 
         // Kept for the log line and the CORS headers, both of which are

@@ -159,7 +159,7 @@ impl<S: crate::service::HttpService> Http3Server<S> {
                 };
                 #[cfg(feature = "webtransport")]
                 if !routes.is_empty() {
-                    let peer = peer_of(&conn);
+                    let peer = H3Peer::of(&conn);
                     let served = crate::server::webtransport::serve_connection(conn, service, max_body, peer, routes);
                     if let Err(e) = served.await {
                         log::debug!("h3 connection ended: {e}");
@@ -204,7 +204,7 @@ where
         max_body: usize,
         mut closing: watch::Receiver<bool>,
     ) -> Result<()> {
-        let peer = peer_of(&quic_conn);
+        let peer = H3Peer::of(&quic_conn);
         let quic = quic_conn.clone();
 
         let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(quic_conn))
@@ -272,7 +272,7 @@ where
         mut stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
         mut service: S,
         max_body: usize,
-        peer: Option<crate::tls::PeerIdentity>,
+        peer: H3Peer,
     ) -> Result<()> {
         let (parts, _) = h3_request.into_parts();
 
@@ -296,9 +296,7 @@ where
 
         let body = if buf.is_empty() { Body::empty() } else { Body::from(buf.freeze()) };
         let mut toxi_req = Request::from_parts(parts, body);
-        if let Some(peer) = peer {
-            toxi_req.extensions_mut().insert(peer);
-        }
+        peer.stamp(toxi_req.extensions_mut());
 
         // Kept for the log line, which is written after the request has
         // been consumed and is the only place a 5xx's detail survives.
@@ -339,11 +337,30 @@ where
     }
 }
 
-/// rustls hands quinn the verified chain, if there was one
-fn peer_of(conn: &quinn::Connection) -> Option<crate::tls::PeerIdentity> {
-    conn.peer_identity()
-        .and_then(|any| any.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok())
-        .map(|chain| crate::tls::PeerIdentity::new(*chain))
+/// Who a QUIC connection is from: its address, and the verified client
+/// chain if there was one.
+#[derive(Clone)]
+pub(crate) struct H3Peer {
+    identity: Option<crate::tls::PeerIdentity>,
+    addr: crate::PeerAddr,
+}
+
+impl H3Peer {
+    pub(crate) fn of(conn: &quinn::Connection) -> Self {
+        // rustls hands quinn the verified chain, if there was one
+        let identity = conn
+            .peer_identity()
+            .and_then(|any| any.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok())
+            .map(|chain| crate::tls::PeerIdentity::new(*chain));
+        H3Peer { identity, addr: crate::PeerAddr::from(conn.remote_address()) }
+    }
+
+    pub(crate) fn stamp(&self, extensions: &mut http::Extensions) {
+        if let Some(identity) = &self.identity {
+            extensions.insert(identity.clone());
+        }
+        extensions.insert(self.addr.clone());
+    }
 }
 
 fn wrap<E: std::fmt::Display>(e: E) -> crate::error::Error {

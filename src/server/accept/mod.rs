@@ -53,6 +53,11 @@ pub(crate) trait Listener: Send + Sync + 'static {
     /// Per-connection socket options, run on the connection's own task.
     fn tune(_io: &Self::Io) {}
 
+    /// Who is on the other end, put in each request's extensions.
+    fn peer(_io: &Self::Io) -> Option<crate::PeerAddr> {
+        None
+    }
+
     /// Take a connection off this runtime's reactor.
     fn detach(io: Self::Io) -> std::io::Result<Self::Moved>;
 
@@ -72,6 +77,10 @@ impl Listener for TcpListener {
         // Nagle off: small JSON responses stall behind delayed ACKs otherwise, at
         // negligible packet cost. A failure here doesn't change the common path.
         let _ = stream.set_nodelay(true);
+    }
+
+    fn peer(stream: &TcpStream) -> Option<crate::PeerAddr> {
+        stream.peer_addr().ok().map(crate::PeerAddr::from)
     }
 
     fn detach(io: TcpStream) -> std::io::Result<std::net::TcpStream> {

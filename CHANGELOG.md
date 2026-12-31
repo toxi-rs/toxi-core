@@ -10,6 +10,7 @@ which remains the full documentation hub.
 
 - `Http3Server` shuts down gracefully. On Ctrl-C or SIGTERM it stops taking new connections, sends each open one a GOAWAY, waits up to `shutdown_timeout` (30 seconds by default) for requests in flight, and returns. `with_shutdown_signal(future)` adds a trigger of your own.
 - `Http3Server::max_connections` caps concurrent QUIC connections. A client past the cap is refused during the handshake.
+- Every request carries the client's address as a `PeerAddr` extension, on TCP, TLS, HTTP/2, HTTP/3 and unix sockets. Take it as an extractor (`PeerAddr` or `Option<PeerAddr>`) or read it from `req.extensions()`. On a unix socket it says so and has no IP. `BodyAdapter::with_peer_addr` sets it for a connection you serve yourself.
 
 ### Changed
 

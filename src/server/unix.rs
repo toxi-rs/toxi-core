@@ -5,10 +5,9 @@
 //! replaced, one a live server still answers on is not, and ours is removed
 //! when the listener closes.
 //!
-//! A unix connection has no IP address. Toxi does not attach a peer address
-//! to requests on any listener, so nothing downstream is waiting for a
-//! `SocketAddr` that will not come. Behind a proxy, the client address is in
-//! the header the proxy sets.
+//! A unix connection has no IP address. Its requests still carry a
+//! [`PeerAddr`](crate::PeerAddr), one that says unix and has no IP. Behind
+//! a proxy, the client address is in the header the proxy sets.
 
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -37,6 +36,14 @@ impl Listener for UnixSocket {
 
     fn accept_io(&self) -> impl std::future::Future<Output = std::io::Result<UnixStream>> + Send {
         async move { self.listener.accept().await.map(|(stream, _)| stream) }
+    }
+
+    fn peer(stream: &UnixStream) -> Option<crate::PeerAddr> {
+        let path = stream
+            .peer_addr()
+            .ok()
+            .and_then(|a| a.as_pathname().map(Path::to_path_buf));
+        Some(crate::PeerAddr::unix(path))
     }
 
     fn detach(io: UnixStream) -> std::io::Result<Self::Moved> {

@@ -191,6 +191,7 @@ async fn serve_tls_connection<S>(
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
     S::Future: Send + 'static,
 {
+    let peer_addr = stream.peer_addr().ok().map(crate::PeerAddr::from);
     let tls_stream = match secured.acceptor.accept(stream).await {
         Ok(tls_stream) => tls_stream,
         Err(err) => {
@@ -229,7 +230,8 @@ async fn serve_tls_connection<S>(
         .with_cors(secured.cors)
         .with_body_limit(secured.max_body_size)
         .with_body_idle_timeout(secured.body_idle)
-        .with_peer_identity(peer);
+        .with_peer_identity(peer)
+        .with_peer_addr(peer_addr);
     let hyper_service = TowerToHyperService::new(service);
 
     let result = match negotiated {

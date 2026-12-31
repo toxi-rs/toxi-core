@@ -20,6 +20,7 @@ pub struct BodyAdapter<S> {
     max_body_size: usize,
     body_idle: Option<std::time::Duration>,
     peer: Option<crate::tls::PeerIdentity>,
+    peer_addr: Option<crate::PeerAddr>,
 }
 
 pub(crate) use super::cors::{CorsRequest, ResolvedCors};
@@ -33,6 +34,7 @@ impl<S> BodyAdapter<S> {
             max_body_size: 0,
             body_idle: None,
             peer: None,
+            peer_addr: None,
         }
     }
 
@@ -54,6 +56,13 @@ impl<S> BodyAdapter<S> {
     /// request, because that is where the handshake is.
     pub fn with_peer_identity(mut self, peer: Option<crate::tls::PeerIdentity>) -> Self {
         self.peer = peer;
+        self
+    }
+
+    /// The address of the connection's remote end, put in every request's
+    /// extensions as a [`PeerAddr`](crate::PeerAddr).
+    pub fn with_peer_addr(mut self, peer: Option<crate::PeerAddr>) -> Self {
+        self.peer_addr = peer;
         self
     }
 
@@ -111,6 +120,9 @@ where
         }
         if let Some(peer) = &self.peer {
             req.extensions_mut().insert(peer.clone());
+        }
+        if let Some(addr) = &self.peer_addr {
+            req.extensions_mut().insert(addr.clone());
         }
         let cors = self.cors.clone();
         let cors_req = cors.as_ref().map(|_| CorsRequest::from_headers(req.headers()));

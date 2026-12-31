@@ -79,8 +79,9 @@ router.post("/posts", create);
 ```
 
 Built-in extractors: `Path<T>`, `Query<T>`, `Json<T>`, `Form<T>`,
-`RawBody<T>`, `Cookies`, `State<T>`, `Trace`, `PathParams`,
-`WebSocketUpgrade` and `Multipart`. Implement `FromRequest` to add your own.
+`RawBody<T>`, `Cookies`, `State<T>`, `Trace`, `PathParams`, `PeerAddr`
+(the client's address, on every listener), `WebSocketUpgrade` and
+`Multipart`. Implement `FromRequest` to add your own.
 
 Static segments beat `:param`, and `:param` beats a `*` catch-all, in any
 registration order. So `/users/me` and `/users/:id` can live side by side.

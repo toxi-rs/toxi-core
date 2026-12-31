@@ -29,6 +29,7 @@ pub(super) async fn serve_connection<S, L>(
     L: Listener,
 {
     L::tune(&stream);
+    let peer = L::peer(&stream);
 
     // Toxi's own HTTP/1.1 path. A connection that opens with the HTTP/2
     // preface is handed back to hyper below, so this never costs a protocol.
@@ -46,6 +47,7 @@ pub(super) async fn serve_connection<S, L>(
                 serving.write_idle,
                 serving.head_timeout,
                 serving.resolved_cors.as_ref(),
+                peer.as_ref(),
                 closing,
             )
             .await
@@ -55,7 +57,7 @@ pub(super) async fn serve_connection<S, L>(
                 // the socket, or it starts reading midway through a request.
                 Ok(crate::server::h1::Outcome::NotOurProtocol(read)) => {
                     let io = TokioIo::new(crate::server::h1::Rewind::new(read, stream));
-                    Box::pin(serve_with_hyper(io, serving, shutdown)).await;
+                    Box::pin(serve_with_hyper(io, serving, shutdown, peer)).await;
                     return;
                 }
                 Err(e) => {
@@ -68,7 +70,7 @@ pub(super) async fn serve_connection<S, L>(
     };
 
     let io = TokioIo::new(stream);
-    Box::pin(serve_with_hyper(io, serving, shutdown)).await;
+    Box::pin(serve_with_hyper(io, serving, shutdown, peer)).await;
 }
 
 // Flow-control credit, not buffers: this bounds how much a peer may have
@@ -98,6 +100,7 @@ async fn serve_with_hyper<S, I>(
     io: TokioIo<I>,
     serving: Serving<S>,
     mut shutdown: watch::Receiver<bool>,
+    peer: Option<crate::PeerAddr>,
 ) where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
     S::Future: Send + 'static,
@@ -108,7 +111,8 @@ async fn serve_with_hyper<S, I>(
     let head_timeout = serving.head_timeout;
     let service = BodyAdapter::new(serving.service)
         .with_cors(serving.cors)
-        .with_body_limit(serving.max_body_size);
+        .with_body_limit(serving.max_body_size)
+        .with_peer_addr(peer);
     let hyper_service = TowerToHyperService::new(service);
 
     let result: std::result::Result<(), Box<dyn StdError + Send + Sync>> = match http_version {
