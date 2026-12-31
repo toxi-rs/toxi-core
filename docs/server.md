@@ -177,8 +177,15 @@ port.
 
 At startup the server raises the process open file limit as far as the
 system allows (turn this off with `raise_file_limit(false)`). It then sets
-the connection limit to three quarters of the available descriptors, up to
-16,384. Set `max_connections` to choose your own.
+the connection limit to the smaller of two figures: three quarters of the
+available descriptors, and what a quarter of the available memory can
+hold at about 8 KiB a connection. When memory cannot be read the limit is
+at most 16,384. Set `max_connections` to choose your own.
+
+In a container, available memory is the container's memory limit when one
+is set and it is lower than what the host has free (cgroup v2
+`memory.max`, or cgroup v1 `memory.limit_in_bytes`). A 128 MB container
+gets a limit sized for 128 MB, not for the host.
 
 When the limit is reached, new connections are closed right away while
 existing ones keep being served.

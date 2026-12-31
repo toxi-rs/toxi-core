@@ -16,6 +16,7 @@ which remains the full documentation hub.
 
 ### Changed
 
+- The default connection limit follows the container's memory limit (cgroup v2 `memory.max` or v1 `memory.limit_in_bytes`) when it is lower than the host's available memory, so a small container gets a limit it can hold.
 - The deprecated `Server::listen_h3` passes its connection cap and shutdown timeout to the HTTP/3 half, and both halves drain on the same signal.
 
 ## 4.0.0 - 2026-12-18

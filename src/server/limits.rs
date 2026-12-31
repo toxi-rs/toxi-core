@@ -128,12 +128,10 @@ pub(crate) fn connection_budget(soft: u64, available_bytes: Option<u64>) -> usiz
     total.min(usize::MAX as u64) as usize
 }
 
-/// What the host says it can still hand out, or `None` if it will not say.
+/// What the host says it can still hand out, or the container's memory
+/// limit when that is lower. `None` if neither will say.
 fn available_memory() -> Option<u64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb.saturating_mul(1024))
+    super::memory::available()
 }
 
 #[cfg(unix)]

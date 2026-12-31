@@ -129,6 +129,7 @@ pub(crate) mod held;
 #[cfg(feature = "idle-exit")]
 mod idle;
 pub mod limits;
+mod memory;
 mod settings;
 pub(crate) mod shutdown;
 #[cfg(unix)]
