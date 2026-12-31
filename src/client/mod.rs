@@ -82,12 +82,15 @@ mod breaker;
 mod builder;
 mod connect;
 mod error;
+mod propagate;
 mod request;
 mod response;
 mod retry;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod propagate_tests;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -128,6 +131,7 @@ pub(crate) struct Inner {
     default_headers: HeaderMap,
     propagate_deadline: bool,
     propagate_trace: bool,
+    propagation: propagate::Propagation,
 }
 
 /// A pooled HTTP client.
@@ -201,11 +205,14 @@ impl Client {
         mut headers: HeaderMap,
         mut body: ReqBody,
         timeout: Option<Duration>,
+        asked: bool,
     ) -> std::result::Result<ClientResponse, ClientError> {
         let inner = &self.inner;
+        // Only to hosts the app named, or when this call asked.
+        let context = asked || inner.propagation.allows(uri.host().unwrap_or_default());
         // Once, not per attempt: a retried call is one call and reads as
         // one trace.
-        if inner.propagate_trace {
+        if inner.propagate_trace && context {
             crate::trace::ensure_traceparent(&mut headers);
         }
         let url = uri.to_string();
@@ -263,7 +270,7 @@ impl Client {
                 // The callee gets the deadline this call is working to, so
                 // it stops when this process stops waiting. A caller that
                 // set its own keeps it.
-                if inner.propagate_deadline && !dst.contains_key(DEADLINE_HEADER) {
+                if inner.propagate_deadline && context && !dst.contains_key(DEADLINE_HEADER) {
                     if let Some(left) = left {
                         if let Ok(v) = http::HeaderValue::from_str(&encode_timeout(left)) {
                             dst.insert(DEADLINE_HEADER, v);

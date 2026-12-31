@@ -61,6 +61,7 @@ pub struct RequestBuilder {
     headers: HeaderMap,
     body: ReqBody,
     timeout: Option<Option<Duration>>,
+    propagate: bool,
 }
 
 impl RequestBuilder {
@@ -95,6 +96,7 @@ impl RequestBuilder {
             headers: HeaderMap::new(),
             body: ReqBody::Empty,
             timeout: None,
+            propagate: false,
         }
     }
 
@@ -186,6 +188,14 @@ impl RequestBuilder {
         self
     }
 
+    /// Send `traceparent` and `grpc-timeout` on this call, whatever the
+    /// host. See [`ClientBuilder::propagate_to`](crate::client::ClientBuilder::propagate_to)
+    /// for the hosts that always get them.
+    pub fn propagate_context(mut self) -> Self {
+        self.propagate = true;
+        self
+    }
+
     /// Send it.
     pub async fn send(self) -> Result<ClientResponse, ClientError> {
         let uri = self.uri?;
@@ -194,7 +204,7 @@ impl RequestBuilder {
             None => self.client.default_timeout(),
         };
         self.client
-            .execute(self.method, uri, self.headers, self.body, timeout)
+            .execute(self.method, uri, self.headers, self.body, timeout, self.propagate)
             .await
     }
 }

@@ -348,6 +348,7 @@ async fn the_callee_is_told_how_long_the_call_has_left() {
 
     let client = Client::builder()
         .timeout(Duration::from_millis(900))
+        .propagate_to("127.0.0.1")
         .build()
         .unwrap();
     let _ = client.get(&format!("http://{addr}/x")).send().await.unwrap();
@@ -398,7 +399,11 @@ async fn turning_propagation_off_sends_nothing() {
         let _ = sock.write_all(&ok_body("{}")).await;
     });
 
-    let client = Client::builder().no_deadline_propagation().build().unwrap();
+    let client = Client::builder()
+        .propagate_to("127.0.0.1")
+        .no_deadline_propagation()
+        .build()
+        .unwrap();
     let _ = client.get(&format!("http://{addr}/x")).send().await.unwrap();
     assert!(!seen.lock().unwrap().to_lowercase().contains("grpc-timeout"));
 }
@@ -424,7 +429,7 @@ async fn capture() -> (SocketAddr, tokio::sync::oneshot::Receiver<String>) {
 #[tokio::test]
 async fn a_call_with_nothing_in_front_of_it_still_carries_a_trace() {
     let (addr, request) = capture().await;
-    let client = Client::new().unwrap();
+    let client = Client::builder().propagate_to("127.0.0.1").build().unwrap();
     let _ = client.get(&format!("http://{addr}/x")).send().await.unwrap();
 
     let request = request.await.unwrap().to_ascii_lowercase();
@@ -465,7 +470,11 @@ async fn a_call_with_nothing_in_front_of_it_still_carries_a_trace() {
 #[tokio::test]
 async fn a_client_told_not_to_trace_sends_nothing() {
     let (addr, request) = capture().await;
-    let client = Client::builder().no_trace_propagation().build().unwrap();
+    let client = Client::builder()
+        .propagate_to("127.0.0.1")
+        .no_trace_propagation()
+        .build()
+        .unwrap();
     let _ = client.get(&format!("http://{addr}/x")).send().await.unwrap();
     let request = request.await.unwrap().to_ascii_lowercase();
     assert!(!request.contains("traceparent"), "{request}");

@@ -9,6 +9,7 @@ use hyper_util::rt::TokioExecutor;
 
 use super::breaker::CircuitBreaker;
 use super::connect::{ClientTls, Connector};
+use super::propagate::Propagation;
 use super::retry::{RetryBudget, RetryPolicy};
 use super::{Client, Inner, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TIMEOUT};
 use crate::error::Result;
@@ -27,6 +28,7 @@ pub struct ClientBuilder {
     default_headers: HeaderMap,
     propagate_deadline: bool,
     propagate_trace: bool,
+    propagation: Propagation,
 }
 
 impl Default for ClientBuilder {
@@ -44,6 +46,7 @@ impl Default for ClientBuilder {
             default_headers: HeaderMap::new(),
             propagate_deadline: true,
             propagate_trace: true,
+            propagation: Propagation::default(),
         }
     }
 }
@@ -133,24 +136,57 @@ impl ClientBuilder {
         self
     }
 
-    /// Stop telling the callee how long this call has left.
+    /// Send `traceparent` and `grpc-timeout` to `host` on every call.
     ///
-    /// On by default. The client sends the remaining deadline in
-    /// `grpc-timeout`, which is what makes a timeout at the edge stop the
-    /// work three services in rather than only the waiting in front of it.
-    /// A server that does not know the header ignores it; turn this off for
-    /// a third party that would rather not see it.
+    /// The client adds a trace id and the time the call has left only for
+    /// the hosts named here, or for one call that asks with
+    /// [`RequestBuilder::propagate_context`](crate::client::RequestBuilder::propagate_context).
+    /// Other hosts, a third-party API say, see neither. Headers you set on
+    /// a call yourself are always sent.
+    ///
+    /// `host` is a name as it appears in the URL (`orders.internal`,
+    /// `10.0.0.7`), or `*.svc.cluster.local` for every name under a
+    /// domain. Call it once per host.
+    ///
+    /// ```rust,no_run
+    /// # fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// let http = toxi_core::client::Client::builder()
+    ///     .propagate_to("orders.internal")
+    ///     .propagate_to("*.svc.cluster.local")
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn propagate_to(mut self, host: &str) -> Self {
+        self.propagation.add(host);
+        self
+    }
+
+    /// Send `traceparent` and `grpc-timeout` to every host, for a client
+    /// that only ever calls your own services.
+    pub fn propagate_everywhere(mut self) -> Self {
+        self.propagation = Propagation::Everywhere;
+        self
+    }
+
+    /// Never add a `grpc-timeout`, even for the hosts named in
+    /// [`propagate_to`](Self::propagate_to).
+    ///
+    /// The header carries the time the call has left, which lets a
+    /// timeout at the edge stop the work three services in rather than
+    /// only the waiting in front of it.
     pub fn no_deadline_propagation(mut self) -> Self {
         self.propagate_deadline = false;
         self
     }
 
-    /// Stop putting a `traceparent` on calls that do not already carry one.
+    /// Never add a `traceparent`, even for the hosts named in
+    /// [`propagate_to`](Self::propagate_to).
     ///
-    /// On by default. A call made inside a handler usually inherits one
-    /// through `GrpcContext::outgoing`; a call made with no inbound request
-    /// behind it gets a fresh trace rather than none, so the two sides of
-    /// the hop can still be lined up in a log.
+    /// For those hosts a call made inside a handler usually inherits a
+    /// trace through `GrpcContext::outgoing`; a call with no inbound
+    /// request behind it gets a fresh trace rather than none, so the two
+    /// sides of the hop can still be lined up in a log.
     pub fn no_trace_propagation(mut self) -> Self {
         self.propagate_trace = false;
         self
@@ -202,6 +238,7 @@ impl ClientBuilder {
                 default_headers: self.default_headers,
                 propagate_deadline: self.propagate_deadline,
                 propagate_trace: self.propagate_trace,
+                propagation: self.propagation,
             }),
         })
     }

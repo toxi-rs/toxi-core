@@ -31,9 +31,10 @@ trace starts.
 `is_sampled()`, `continued()`, `traceparent()` and `apply(&mut headers)`.
 `ensure_traceparent(&mut headers)` adds a header only if one is missing.
 
-The HTTP client and the gRPC client add `traceparent` to every outgoing
-call. Turn it off on the HTTP client with
-`ClientBuilder::no_trace_propagation`.
+The gRPC client adds `traceparent` to every outgoing call. The HTTP client
+adds it only for the hosts named with `ClientBuilder::propagate_to`, or on
+one call with `RequestBuilder::propagate_context`, so a third-party API does
+not see it; see [client.md](client.md#trace-and-deadline-headers).
 
 ## Deadlines with grpc-timeout
 
@@ -55,8 +56,10 @@ assert_eq!(parse_timeout("999999999m"), None);
 
 `remaining_from_headers(&headers)` returns the time left on a request.
 
-The HTTP client sends its deadline with each call (turn off with
-`ClientBuilder::no_deadline_propagation`). `GrpcClient` does too, and uses
+The HTTP client sends its deadline to the same hosts it sends
+`traceparent` to: those named with `ClientBuilder::propagate_to`, or one
+call with `RequestBuilder::propagate_context`. `GrpcClient` sends it on
+every call, and uses
 the shorter of its own deadline and the one it inherited, so a deadline can
 only shrink as it travels. A gRPC handler that runs out of time answers
 `DEADLINE_EXCEEDED`.

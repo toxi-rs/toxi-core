@@ -16,6 +16,7 @@ which remains the full documentation hub.
 
 ### Changed
 
+- The HTTP client adds `traceparent` and `grpc-timeout` only for hosts named with `ClientBuilder::propagate_to(host)` (an exact name or `*.domain`), or on one call with `RequestBuilder::propagate_context()`. Other hosts, such as third-party APIs, see neither. `ClientBuilder::propagate_everywhere()` sends them to every host as before. Headers set on a call yourself are always sent. The gRPC client is unchanged.
 - `Router::layer` with a layer whose service is an `Endpoint` wraps the whole router, like a tower layer: routes registered before it, and 404 and 405 answers, go through it too. The first layer added is the outermost, whatever its kind. To wrap only the routes registered after a layer, as a guard for some routes, use the new `Router::route_layer`.
 - The default connection limit follows the container's memory limit (cgroup v2 `memory.max` or v1 `memory.limit_in_bytes`) when it is lower than the host's available memory, so a small container gets a limit it can hold.
 - The deprecated `Server::listen_h3` passes its connection cap and shutdown timeout to the HTTP/3 half, and both halves drain on the same signal.

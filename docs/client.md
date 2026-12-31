@@ -83,14 +83,46 @@ timeout runs out while you are still reading it.
 | `circuit_breaker(breaker)` | none |
 | `default_header(name, value)` | none |
 | `user_agent(s)` | none sent |
-| `no_deadline_propagation()` | deadlines are sent |
-| `no_trace_propagation()` | `traceparent` is sent |
+| `propagate_to(host)` | no host gets `traceparent` or `grpc-timeout` |
+| `propagate_everywhere()` | off |
+| `no_deadline_propagation()` | `grpc-timeout` goes to the hosts above |
+| `no_trace_propagation()` | `traceparent` goes to the hosts above |
 
 Over HTTPS, HTTP/2 is used when the server supports it. Over plain HTTP,
 call `http2_prior_knowledge()` to use HTTP/2.
 
-Every call carries a `traceparent` and a `grpc-timeout` with the time left.
-See [context.md](context.md).
+### Trace and deadline headers
+
+The client can add a `traceparent` (the trace id) and a `grpc-timeout`
+(the time the call has left) so the service you call joins the trace and
+stops working when you stop waiting. It adds them only for the hosts you
+name, so a third-party API never sees them:
+
+```rust,no_run
+use toxi_core::client::Client;
+
+# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let http = Client::builder()
+    .propagate_to("orders.internal")
+    .propagate_to("*.svc.cluster.local") // every name under it
+    .build()?;
+
+// orders.internal gets both headers
+http.get("http://orders.internal/orders").send().await?;
+// api.example.com gets neither
+http.get("https://api.example.com/v1/rates").send().await?;
+// unless one call asks for them
+http.get("https://partner.example.com/hook").propagate_context().send().await?;
+# Ok(())
+# }
+```
+
+A host is matched by the name in the URL, without the port.
+`propagate_everywhere()` sends both to every host, for a client that only
+calls your own services. `no_trace_propagation()` and
+`no_deadline_propagation()` turn one header off for every host. Headers you
+set on a call yourself, such as a `traceparent` from `GrpcContext::outgoing`,
+are always sent as they are. See [context.md](context.md).
 
 ## Errors
 
