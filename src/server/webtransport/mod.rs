@@ -78,6 +78,8 @@ pub(crate) async fn serve_connection<S>(
     max_body: usize,
     peer: crate::server::http3_server::H3Peer,
     routes: Routes,
+    stopping: tokio::sync::watch::Receiver<bool>,
+    grace: std::time::Duration,
 ) -> Result<()>
 where
     S: Service<ToxiRequest, Response = ToxiResponse, Error = Error> + Clone + Send + Sync + 'static,
@@ -129,6 +131,11 @@ where
                 Err(e) => return Err(Error::InternalServerError(format!("h3 accept: {e}"))),
             },
             Some(connect) = connect_rx.recv() => break connect,
+            // no session yet: nothing to wait for
+            _ = until_stopping(stopping.clone()) => {
+                let _ = h3_conn.shutdown(1).await;
+                return Ok(());
+            }
         }
     };
 
@@ -149,14 +156,32 @@ where
         request: parts,
         bi: AsyncMutex::new(bi_rx),
         uni: AsyncMutex::new(uni_rx),
+        stopping: stopping.clone(),
     };
 
     let driver = tokio::spawn(drive(inner, bi_tx, uni_tx, service, max_body, peer));
-    handler(session).await;
+    // the handler hears the stop through session.stopping(); one that
+    // does not return within the grace period is closed here
+    let deadline = async {
+        until_stopping(stopping).await;
+        tokio::time::sleep(grace).await;
+    };
+    tokio::select! {
+        _ = handler(session) => {}
+        _ = deadline => {
+            quic.close(quinn::VarInt::from_u32(0x100), b"server shutting down");
+        }
+    }
     driver.abort();
     // handler done, session done
     quic.close(quinn::VarInt::from_u32(0), b"");
     Ok(())
+}
+
+async fn until_stopping(mut rx: tokio::sync::watch::Receiver<bool>) {
+    if rx.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Keep the connection polled and route what arrives: streams to the

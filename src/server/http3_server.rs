@@ -154,6 +154,8 @@ impl<S: crate::service::HttpService> Http3Server<S> {
             let token = drain.clone();
             let closing = closing.clone();
             #[cfg(feature = "webtransport")]
+            let grace = self.shutdown_grace;
+            #[cfg(feature = "webtransport")]
             let routes = self.webtransport.clone();
             tokio::spawn(async move {
                 let _held = (permit, token);
@@ -167,7 +169,9 @@ impl<S: crate::service::HttpService> Http3Server<S> {
                 #[cfg(feature = "webtransport")]
                 if !routes.is_empty() {
                     let peer = H3Peer::of(&conn);
-                    let served = crate::server::webtransport::serve_connection(conn, service, max_body, peer, routes);
+                    let served = crate::server::webtransport::serve_connection(
+                        conn, service, max_body, peer, routes, closing, grace,
+                    );
                     if let Err(e) = served.await {
                         log::debug!("h3 connection ended: {e}");
                     }

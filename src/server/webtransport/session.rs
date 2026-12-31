@@ -79,6 +79,7 @@ pub struct WebTransportSession {
     pub(crate) uni: AsyncMutex<mpsc::Receiver<RecvStream>>,
     pub(crate) reader: AsyncMutex<Reader>,
     pub(crate) sender: std::sync::Mutex<Sender>,
+    pub(crate) stopping: tokio::sync::watch::Receiver<bool>,
 }
 
 impl std::fmt::Debug for WebTransportSession {
@@ -159,6 +160,21 @@ impl WebTransportSession {
     /// End the session with an application code and a reason.
     pub fn close(&self, code: u32, reason: &str) {
         self.quic.close(quinn::VarInt::from_u32(code), reason.as_bytes());
+    }
+
+    /// Resolves once the server begins to shut down.
+    ///
+    /// Finish up and return (or [`close`](Self::close) with a code of your
+    /// own) when it does. A session still open when `shutdown_timeout`
+    /// runs out is closed by the server.
+    pub async fn stopping(&self) {
+        let mut rx = self.stopping.clone();
+        let _ = rx.wait_for(|stop| *stop).await;
+    }
+
+    /// Whether the server has begun to shut down.
+    pub fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
     }
 
     /// Wait for the session to end, from either side.

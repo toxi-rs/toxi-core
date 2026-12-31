@@ -323,8 +323,9 @@ On Ctrl-C or SIGTERM, or when the future given to
 `with_shutdown_signal` finishes, the HTTP/3 listener stops taking new
 connections, sends each open connection a GOAWAY, waits up to
 `shutdown_timeout` (30 s by default) for requests in flight, and returns.
-An open WebTransport session keeps it waiting until the session ends or
-the timeout passes. `max_connections(n)` caps concurrent QUIC connections;
+An open WebTransport session hears about the stop through
+`session.stopping()`; one still open when `shutdown_timeout` runs out is
+closed by the server. `max_connections(n)` caps concurrent QUIC connections;
 a client past the cap is refused during the handshake. Unset, there is no
 cap.
 

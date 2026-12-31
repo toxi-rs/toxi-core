@@ -72,6 +72,7 @@ A CONNECT to a path with no handler gets a 404.
 | `max_datagram_size()` | The largest message that fits right now |
 | `close(code, reason)` | End the session |
 | `closed()` | Wait until the session ends, from either side |
+| `stopping()`, `is_stopping()` | The server has begun to shut down |
 | `path()`, `request()`, `remote_addr()` | Who opened it and how |
 
 `SendStream` and `RecvStream` work with tokio's `AsyncWriteExt` and
@@ -97,6 +98,24 @@ async fn session(s: WebTransportSession) {
                 break;
             }
         }
+    }
+}
+```
+
+## Shutdown
+
+When the server begins to shut down, `session.stopping()` resolves. Finish
+what you are doing and return, or `close` with a code the client
+understands. A session still open when `shutdown_timeout` runs out is
+closed by the server, so a session never holds up the stop for longer
+than that.
+
+```rust,no_run
+# use toxi_core::server::webtransport::WebTransportSession;
+async fn session(s: WebTransportSession) {
+    tokio::select! {
+        _ = s.stopping() => s.close(0, "server restarting"),
+        _ = s.closed() => {}
     }
 }
 ```
