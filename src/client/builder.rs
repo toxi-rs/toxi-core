@@ -10,6 +10,7 @@ use hyper_util::rt::TokioExecutor;
 use super::breaker::CircuitBreaker;
 use super::connect::{ClientTls, Connector};
 use super::propagate::Propagation;
+use super::redirect::RedirectPolicy;
 use super::retry::{RetryBudget, RetryPolicy};
 use super::{Client, Inner, DEFAULT_CONNECT_TIMEOUT, DEFAULT_TIMEOUT};
 use crate::error::Result;
@@ -29,6 +30,7 @@ pub struct ClientBuilder {
     propagate_deadline: bool,
     propagate_trace: bool,
     propagation: Propagation,
+    redirect: RedirectPolicy,
 }
 
 impl Default for ClientBuilder {
@@ -47,6 +49,7 @@ impl Default for ClientBuilder {
             propagate_deadline: true,
             propagate_trace: true,
             propagation: Propagation::default(),
+            redirect: RedirectPolicy::none(),
         }
     }
 }
@@ -120,6 +123,14 @@ impl ClientBuilder {
     /// Retry, off unless set.
     pub fn retry(mut self, policy: RetryPolicy) -> Self {
         self.retry = Some(policy);
+        self
+    }
+
+    /// Follow redirects. Off unless set: a 3xx comes back as it is. See
+    /// [`RedirectPolicy`](crate::client::RedirectPolicy) for what is
+    /// followed and which headers are left off on another origin.
+    pub fn redirect(mut self, policy: RedirectPolicy) -> Self {
+        self.redirect = policy;
         self
     }
 
@@ -239,6 +250,7 @@ impl ClientBuilder {
                 propagate_deadline: self.propagate_deadline,
                 propagate_trace: self.propagate_trace,
                 propagation: self.propagation,
+                redirect: self.redirect,
             }),
         })
     }

@@ -83,6 +83,7 @@ mod builder;
 mod connect;
 mod error;
 mod propagate;
+mod redirect;
 mod request;
 mod response;
 mod retry;
@@ -91,6 +92,8 @@ mod retry;
 mod tests;
 #[cfg(test)]
 mod propagate_tests;
+#[cfg(test)]
+mod redirect_tests;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -102,6 +105,7 @@ pub use breaker::{BreakerConfig, CircuitBreaker, CircuitState};
 pub use builder::ClientBuilder;
 pub use connect::ClientTls;
 pub use error::ClientError;
+pub use redirect::RedirectPolicy;
 pub use request::RequestBuilder;
 pub use response::ClientResponse;
 pub use retry::RetryPolicy;
@@ -132,6 +136,7 @@ pub(crate) struct Inner {
     propagate_deadline: bool,
     propagate_trace: bool,
     propagation: propagate::Propagation,
+    redirect: RedirectPolicy,
 }
 
 /// A pooled HTTP client.
@@ -194,6 +199,10 @@ impl Client {
         self.inner.timeout
     }
 
+    pub(crate) fn redirect_policy(&self) -> RedirectPolicy {
+        self.inner.redirect
+    }
+
     pub(crate) fn default_timeout(&self) -> Option<Duration> {
         self.inner.timeout
     }
@@ -206,6 +215,7 @@ impl Client {
         mut body: ReqBody,
         timeout: Option<Duration>,
         asked: bool,
+        strip: bool,
     ) -> std::result::Result<ClientResponse, ClientError> {
         let inner = &self.inner;
         // Only to hosts the app named, or when this call asked.
@@ -262,6 +272,10 @@ impl Client {
             let mut req = http::Request::builder().method(method.clone()).uri(uri.clone());
             if let Some(dst) = req.headers_mut() {
                 for (name, value) in &inner.default_headers {
+                    // a redirect to another origin does not carry credentials
+                    if strip && redirect::SENSITIVE.contains(name) {
+                        continue;
+                    }
                     dst.insert(name.clone(), value.clone());
                 }
                 for (name, value) in &headers {

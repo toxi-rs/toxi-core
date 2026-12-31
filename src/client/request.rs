@@ -25,6 +25,15 @@ impl ReqBody {
         !matches!(self, ReqBody::Stream(_))
     }
 
+    /// A copy for sending again, if it can be.
+    pub(crate) fn try_clone(&self) -> Option<ReqBody> {
+        match self {
+            ReqBody::Empty => Some(ReqBody::Empty),
+            ReqBody::Bytes(b) => Some(ReqBody::Bytes(b.clone())),
+            ReqBody::Stream(_) => None,
+        }
+    }
+
     pub(crate) fn take(&mut self) -> Body {
         match self {
             ReqBody::Empty => Body::Empty,
@@ -203,9 +212,66 @@ impl RequestBuilder {
             Some(t) => t,
             None => self.client.default_timeout(),
         };
-        self.client
-            .execute(self.method, uri, self.headers, self.body, timeout, self.propagate)
+        let policy = self.client.redirect_policy();
+        if policy.max() == 0 {
+            return self
+                .client
+                .execute(self.method, uri, self.headers, self.body, timeout, self.propagate, false)
+                .await;
+        }
+        follow(self.client, policy, self.method, uri, self.headers, self.body, timeout, self.propagate)
             .await
+    }
+}
+
+/// The call, then each redirect the policy allows, inside one deadline.
+#[allow(clippy::too_many_arguments)]
+async fn follow(
+    client: Client,
+    policy: super::RedirectPolicy,
+    mut method: Method,
+    mut uri: Uri,
+    mut headers: HeaderMap,
+    mut body: ReqBody,
+    timeout: Option<Duration>,
+    propagate: bool,
+) -> Result<ClientResponse, ClientError> {
+    use super::redirect::{rewrite, same_origin, SENSITIVE};
+    let started = std::time::Instant::now();
+    let origin = uri.clone();
+    let mut hops = 0;
+    loop {
+        let left = timeout.map(|t| t.saturating_sub(started.elapsed()));
+        let again = body.try_clone();
+        let strip = !same_origin(&origin, &uri);
+        let res = client
+            .execute(method.clone(), uri.clone(), headers.clone(), body, left, propagate, strip)
+            .await?;
+        if hops >= policy.max() {
+            return Ok(res);
+        }
+        let Some(next) = policy.next(&uri, res.status(), res.headers()) else {
+            return Ok(res);
+        };
+        let (next_method, keep_body) = rewrite(res.status(), &method);
+        body = if keep_body {
+            match again {
+                Some(b) => b,
+                None => return Ok(res),
+            }
+        } else {
+            headers.remove(http::header::CONTENT_TYPE);
+            headers.remove(http::header::CONTENT_LENGTH);
+            ReqBody::Empty
+        };
+        if !same_origin(&uri, &next) {
+            for name in &SENSITIVE {
+                headers.remove(name);
+            }
+        }
+        method = next_method;
+        uri = next;
+        hops += 1;
     }
 }
 

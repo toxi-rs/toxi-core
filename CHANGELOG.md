@@ -10,6 +10,7 @@ which remains the full documentation hub.
 
 - `Http3Server` shuts down gracefully. On Ctrl-C or SIGTERM it stops taking new connections, sends each open one a GOAWAY, waits up to `shutdown_timeout` (30 seconds by default) for requests in flight, and returns. `with_shutdown_signal(future)` adds a trigger of your own.
 - `Http3Server::max_connections` caps concurrent QUIC connections. A client past the cap is refused during the handshake.
+- `ClientBuilder::redirect(RedirectPolicy::follow(n))` follows redirects: up to `n` hops, the same scheme unless `.any_scheme()` is set, with `authorization`, `proxy-authorization` and `cookie` left off on a hop to another origin. Redirects are still not followed by default.
 - `Server::with_graceful_shutdown(future)` starts a graceful shutdown when the future finishes, alongside Ctrl-C and SIGTERM. `SecureServer` has it too.
 - `ShutdownHandle` for `Server`, `SecureServer` and `Http3Server` (`with_shutdown_handle`): `shutdown()` starts the stop from your code, `stopping()` resolves when a stop begins whatever started it, and `stopped()` once the requests in flight are done. Tie background tasks to it so they stop with the server.
 - Every request carries the client's address as a `PeerAddr` extension, on TCP, TLS, HTTP/2, HTTP/3 and unix sockets. Take it as an extractor (`PeerAddr` or `Option<PeerAddr>`) or read it from `req.extensions()`. On a unix socket it says so and has no IP. `BodyAdapter::with_peer_addr` sets it for a connection you serve yourself.

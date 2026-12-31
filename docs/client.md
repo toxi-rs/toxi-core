@@ -81,6 +81,7 @@ timeout runs out while you are still reading it.
 | `no_tls()` | allow plain HTTP only |
 | `retry(RetryPolicy)` | no retries |
 | `circuit_breaker(breaker)` | none |
+| `redirect(RedirectPolicy)` | redirects are not followed |
 | `default_header(name, value)` | none |
 | `user_agent(s)` | none sent |
 | `propagate_to(host)` | no host gets `traceparent` or `grpc-timeout` |
@@ -90,6 +91,36 @@ timeout runs out while you are still reading it.
 
 Over HTTPS, HTTP/2 is used when the server supports it. Over plain HTTP,
 call `http2_prior_knowledge()` to use HTTP/2.
+
+### Redirects
+
+A 3xx comes back as it is unless the client is given a policy:
+
+```rust,no_run
+use toxi_core::client::{Client, RedirectPolicy};
+
+# fn run() -> Result<(), Box<dyn std::error::Error>> {
+let http = Client::builder()
+    .redirect(RedirectPolicy::follow(5)) // up to 5 hops, same scheme
+    .build()?;
+let lenient = Client::builder()
+    .redirect(RedirectPolicy::follow(5).any_scheme()) // http and https both ways
+    .build()?;
+# Ok(())
+# }
+```
+
+- Past the limit, the last redirect response comes back, so its status
+  and `location` header can still be read. `res.url()` is the URL that
+  answered.
+- On a hop to another origin (a different scheme, host or port), the
+  `authorization`, `proxy-authorization` and `cookie` headers are left off,
+  default headers included. Other headers go along.
+- 303 turns the call into a GET with no body (a HEAD stays a HEAD), and so
+  do 301 and 302 for a POST. 307 and 308 repeat the method and body. A
+  streamed body cannot be sent twice, so a 307 or 308 after one comes back
+  unfollowed.
+- The call's deadline covers every hop.
 
 ### Trace and deadline headers
 
