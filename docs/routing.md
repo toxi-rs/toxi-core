@@ -242,10 +242,20 @@ adapters called on one need the request type named:
 `ServiceExt::<Request>::map_response(router, |res| ..)`. `ServiceBuilder`
 and `Server::new` need nothing extra.
 
-A layer whose service implements `Endpoint` is the other kind. It wraps
-each route registered after it and nothing else, which is how a guard for
-some routes but not others is written. Tower layers always sit outside
-those.
+A layer whose service implements `Endpoint` goes on `Router::layer` the
+same way, and wraps the whole router too. The first layer added is the
+outermost, whatever its kind.
+
+For a guard on some routes but not others, use `Router::route_layer`. It
+takes an `Endpoint` layer and wraps each route registered after it and
+nothing else, so register the open routes first:
+
+```rust,ignore
+let mut router = Router::new();
+router.get("/health", health); // open
+let mut router = router.route_layer(RequireKeyLayer);
+router.get("/orders", orders); // needs a key
+```
 
 (The examples are `ignore` because tower-http is not a dependency of this
 crate. `tests/tower_http.rs` runs every one of these layers both ways over

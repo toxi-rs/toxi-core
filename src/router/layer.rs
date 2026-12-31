@@ -1,15 +1,14 @@
 //! What `Router::layer` does with the layer it is given.
 //!
-//! Two kinds of layer go in:
+//! Two kinds of layer go in: one whose service is a `tower::Service`,
+//! which is every tower and tower-http layer, and one whose service is an
+//! [`Endpoint`]. Both wrap the whole router: every route whenever it was
+//! registered, and the misses too (404, 405, a CORS preflight). The
+//! compiler picks between them from the layer's service type, so the call
+//! site is `router.layer(x)` either way.
 //!
-//! - one whose service is a `tower::Service`, which is every tower and
-//!   tower-http layer. It wraps the whole router: every route whenever it
-//!   was registered, and the misses too (404, 405, a CORS preflight).
-//! - one whose service is an [`Endpoint`]. It wraps each route registered
-//!   after it, and nothing else.
-//!
-//! The compiler picks between them from the layer's service type, so the
-//! call site is `router.layer(x)` either way.
+//! `Router::route_layer` takes an Endpoint layer for the routes registered
+//! after it only.
 
 use std::sync::{Arc, OnceLock};
 
@@ -60,10 +59,69 @@ where
     L::Service: Endpoint,
 {
     fn add_to(self, router: &mut Router) {
-        let layer = Arc::new(self);
-        Arc::make_mut(&mut router.middleware).push(Arc::new(move |endpoint| {
+        push_outer(router, Arc::new(move |inner| {
+            Arc::new(self.layer(EndpointService(inner))) as Arc<dyn Endpoint>
+        }));
+    }
+}
+
+fn push_outer(router: &mut Router, outer: Outer) {
+    let mut layers = router.outer.as_ref().map(|o| o.layers.clone()).unwrap_or_default();
+    layers.push(outer);
+    router.outer = Some(Arc::new(OuterStack { layers, built: OnceLock::new() }));
+}
+
+impl Router {
+    /// Wrap each route registered after this call in an [`Endpoint`]
+    /// layer, and nothing else: not the routes already there, and not a
+    /// 404 or 405.
+    ///
+    /// For a guard on some routes and not others, register the open ones
+    /// first. [`layer`](Self::layer) wraps the whole router instead.
+    ///
+    /// ```rust
+    /// use std::future::Future;
+    /// use std::pin::Pin;
+    /// use toxi_core::router::{Endpoint, EndpointService};
+    /// use toxi_core::{Error, Request, Response, Result, Router};
+    ///
+    /// struct RequireKey(EndpointService);
+    ///
+    /// impl Endpoint for RequireKey {
+    ///     fn call(&self, req: Request) -> Pin<Box<dyn Future<Output = Result<Response>> + Send>> {
+    ///         if req.headers().get("x-api-key").is_none() {
+    ///             return Box::pin(async { Err(Error::Unauthorized("api key".into())) });
+    ///         }
+    ///         self.0.call(req)
+    ///     }
+    /// }
+    ///
+    /// struct RequireKeyLayer;
+    ///
+    /// impl tower::Layer<EndpointService> for RequireKeyLayer {
+    ///     type Service = RequireKey;
+    ///     fn layer(&self, inner: EndpointService) -> RequireKey {
+    ///         RequireKey(inner)
+    ///     }
+    /// }
+    ///
+    /// # async fn health() -> Result<Response> { Ok(Response::text("ok")) }
+    /// # async fn orders() -> Result<Response> { Ok(Response::text("[]")) }
+    /// let mut router = Router::new();
+    /// router.get("/health", health); // open
+    /// let mut router = router.route_layer(RequireKeyLayer);
+    /// router.get("/orders", orders); // needs a key
+    /// ```
+    pub fn route_layer<L>(mut self, layer: L) -> Self
+    where
+        L: tower::Layer<EndpointService> + Send + Sync + 'static,
+        L::Service: Endpoint,
+    {
+        let layer = Arc::new(layer);
+        Arc::make_mut(&mut self.middleware).push(Arc::new(move |endpoint| {
             Arc::new(layer.layer(EndpointService(endpoint)))
         }));
+        self
     }
 }
 
@@ -76,12 +134,9 @@ where
     <L::Service as Service<ToxiRequest>>::Error: Into<BoxError> + 'static,
 {
     fn add_to(self, router: &mut Router) {
-        let outer: Outer = Arc::new(move |inner| {
+        push_outer(router, Arc::new(move |inner| {
             Arc::new(Layered(self.layer(EndpointService(inner)))) as Arc<dyn Endpoint>
-        });
-        let mut layers = router.outer.as_ref().map(|o| o.layers.clone()).unwrap_or_default();
-        layers.push(outer);
-        router.outer = Some(Arc::new(OuterStack { layers, built: OnceLock::new() }));
+        }));
     }
 }
 

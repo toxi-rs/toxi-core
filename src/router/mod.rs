@@ -66,11 +66,11 @@
 //! router.get("/", show);
 //! ```
 //!
-//! [`Router::layer`] takes any tower or tower-http layer and wraps the
+//! [`Router::layer`] takes any tower or tower-http layer, or a layer whose
+//! service is an [`Endpoint`](crate::router::Endpoint), and wraps the
 //! whole router in it: every route, whenever it was registered, and the
-//! misses too. A layer whose service is an
-//! [`Endpoint`](crate::router::Endpoint) instead wraps each route
-//! registered after it. A router is also a `tower::Service` from
+//! misses too. [`Router::route_layer`] wraps only the routes registered
+//! after it. A router is also a `tower::Service` from
 //! `http::Request<B>` to `http::Response<Body>`, so `ServiceBuilder` takes
 //! it as it is. See [`service`](crate::service).
 
@@ -214,9 +214,11 @@ impl Router {
 
     /// Wrap the router in a layer.
     ///
-    /// Any tower or tower-http layer works, and wraps the whole router:
-    /// every route whenever it was registered, and the misses (404, 405,
-    /// a CORS preflight) too. The first layer added is the outermost.
+    /// Any tower or tower-http layer works, and so does one whose service
+    /// implements [`Endpoint`]. Either wraps the whole router: every route
+    /// whenever it was registered, and the misses (404, 405, a CORS
+    /// preflight) too. The first layer added is the outermost, whatever
+    /// its kind.
     ///
     /// ```rust,ignore
     /// use std::time::Duration;
@@ -237,9 +239,8 @@ impl Router {
     /// becomes, so CORS headers and compression reach a 404 too, and
     /// [`handle`](Self::handle) on a layered router answers it as `Ok`.
     ///
-    /// A layer whose service implements [`Endpoint`] is the other kind:
-    /// it wraps each route registered after it and nothing else. Tower
-    /// layers always sit outside those.
+    /// To wrap only some routes, use [`route_layer`](Self::route_layer):
+    /// it wraps each route registered after it and nothing else.
     ///
     /// An error a layer returns, a timeout from `tower::timeout` say,
     /// becomes a response with the status it means; see
