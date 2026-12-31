@@ -244,3 +244,31 @@ fn mesh_client() -> Result<Client> {
 own CA, and `private_roots_only()` drops the public roots. Use
 `ClientTls::new()` rather than `ClientTls::default()`, which trusts nothing.
 The gRPC client takes the same `ClientTls`.
+
+### Settings for one host
+
+Two settings apply to one named host and leave every other host on the
+normal check:
+
+```rust
+use toxi_core::client::ClientTls;
+
+# fn run(ca: &std::path::Path) -> toxi_core::Result<()> {
+let tls = ClientTls::new()
+    // billing.internal is checked against its own CA, and only that CA
+    .host_root_ca_pem("billing.internal", ca)?
+    // DANGEROUS: no certificate check at all for this one device
+    .danger_accept_invalid_certs_for_host("192.168.1.20");
+# let _ = tls;
+# Ok(())
+# }
+```
+
+The host is matched exactly against the name or IP address in the URL.
+
+`danger_accept_invalid_certs_for_host` turns off the certificate check for
+that host: an expired, self-signed or wrong-name certificate is accepted,
+so anyone who can intercept traffic to it can read and change it. Use it
+only for a device or test server on a network you control, and prefer
+`host_root_ca_pem` whenever you have the CA. A warning is logged when it
+is set.

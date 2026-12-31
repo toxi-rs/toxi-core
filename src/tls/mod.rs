@@ -24,6 +24,8 @@ pub use acme::AutoTls;
 /// What an outbound TLS connection trusts, and what it presents.
 #[cfg(any(feature = "client", feature = "grpc"))]
 mod client;
+#[cfg(any(feature = "client", feature = "grpc"))]
+mod client_hosts;
 
 #[cfg(any(feature = "client", feature = "grpc"))]
 pub use client::ClientTls;
